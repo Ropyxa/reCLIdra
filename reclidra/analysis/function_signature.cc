@@ -323,19 +323,28 @@ FunctionSignature AnalyzeFunctionSignature(
 
   // 1. Resolve function bounds and chunks.
   std::vector<pe::FunctionEntry> chunks;
+  std::optional<pe::UnwindSummary> unwind;
+  bool found_bounds = false;
   if (ctx.pdata != nullptr) {
     if (const auto* root = ctx.pdata->FindRootContaining(rva);
         root != nullptr) {
       out.begin_rva = root->begin_rva;
       out.end_rva = root->end_rva;
-      out.safetyhook.has_pdata = true;
+      out.safetyhook.has_pdata = root->HasPdata();
+      found_bounds = true;
+      if (root->HasPdata()) {
+        unwind = pe::ParseUnwindInfo(*ctx.image, root->unwind_rva);
+      } else {
+        out.safetyhook.warnings.push_back(
+            "no .pdata entry (leaf or unregistered)");
+      }
       chunks = ctx.pdata->FindChunksForRoot(root->begin_rva);
       if (chunks.empty()) {
         chunks.push_back(*root);
       }
     }
   }
-  if (!out.safetyhook.has_pdata) {
+  if (!found_bounds) {
     out.begin_rva = rva;
     out.end_rva = EstimateLeafFunctionEnd(*ctx.image, rva);
     if (out.end_rva < out.begin_rva) {
@@ -470,8 +479,36 @@ FunctionSignature AnalyzeFunctionSignature(
   };
   std::map<uint32_t, StackArgState> stack_args;
 
+  auto record_stack_arg_read = [&](const DecodedStep& st,
+                                   const ZydisDecodedOperand& op,
+                                   int64_t frame_delta) {
+    if (op.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+        op.mem.base != ZYDIS_REGISTER_RSP ||
+        op.mem.index != ZYDIS_REGISTER_NONE || !op.mem.disp.has_displacement ||
+        (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) == 0) {
+      return;
+    }
+    const int64_t caller_off = op.mem.disp.value - frame_delta;
+    if (caller_off < 0x28 || caller_off >= 0x100 || (caller_off % 8) != 0) {
+      return;
+    }
+    const uint32_t uoff = static_cast<uint32_t>(caller_off);
+    auto& sa = stack_args[uoff];
+    const uint32_t bits = op.size > 0 ? static_cast<uint32_t>(op.size) : 64U;
+    if (bits > sa.width_bits) {
+      sa.width_bits = bits;
+    }
+    if (st.insn.operand_count_visible >= 1 &&
+        st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+        ZydisRegisterGetClass(st.operands[0].reg.value) == ZYDIS_REGCLASS_XMM) {
+      sa.is_float = true;
+    }
+  };
+
   int64_t rsp_delta = 0;
+  uint32_t tracked_prolog_end_rva = out.begin_rva;
   bool rsp_valid = true;
+  bool has_dynamic_rsp = false;
   bool volatile_clobbered = false;
   const size_t arg_scan_limit = std::min<size_t>(entry_steps.size(), 64);
 
@@ -483,20 +520,33 @@ FunctionSignature AnalyzeFunctionSignature(
     if (rsp_valid) {
       if (st.insn.mnemonic == ZYDIS_MNEMONIC_PUSH) {
         rsp_delta += 8;
+        tracked_prolog_end_rva = st.rva + st.insn.length;
       } else if (st.insn.mnemonic == ZYDIS_MNEMONIC_POP) {
         rsp_delta -= 8;
       } else if (st.insn.mnemonic == ZYDIS_MNEMONIC_SUB &&
                  st.insn.operand_count_visible >= 2 &&
                  st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                 st.operands[0].reg.value == ZYDIS_REGISTER_RSP &&
-                 st.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        rsp_delta += static_cast<int64_t>(st.operands[1].imm.value.s);
+                 st.operands[0].reg.value == ZYDIS_REGISTER_RSP) {
+        if (st.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+          rsp_delta += static_cast<int64_t>(st.operands[1].imm.value.s);
+          tracked_prolog_end_rva = st.rva + st.insn.length;
+        } else {
+          has_dynamic_rsp = true;
+          rsp_valid = false;
+        }
       } else if (st.insn.mnemonic == ZYDIS_MNEMONIC_ADD &&
                  st.insn.operand_count_visible >= 2 &&
                  st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                  st.operands[0].reg.value == ZYDIS_REGISTER_RSP &&
                  st.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         rsp_delta -= static_cast<int64_t>(st.operands[1].imm.value.s);
+      } else if ((st.insn.mnemonic == ZYDIS_MNEMONIC_AND ||
+                  st.insn.mnemonic == ZYDIS_MNEMONIC_MOV) &&
+                 st.insn.operand_count_visible >= 1 &&
+                 st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                 st.operands[0].reg.value == ZYDIS_REGISTER_RSP) {
+        has_dynamic_rsp = true;
+        rsp_valid = false;
       } else if (st.insn.meta.category == ZYDIS_CATEGORY_COND_BR ||
                  st.insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
                  st.insn.meta.category == ZYDIS_CATEGORY_RET) {
@@ -553,26 +603,8 @@ FunctionSignature AnalyzeFunctionSignature(
             }
           }
           // Stack argument read: [rsp + disp] where disp - rsp_delta >= 0x28.
-          if (rsp_valid && op.mem.base == ZYDIS_REGISTER_RSP &&
-              op.mem.index == ZYDIS_REGISTER_NONE && op.mem.disp.has_displacement &&
-              (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0) {
-            const int64_t caller_off = op.mem.disp.value - rsp_delta;
-            if (caller_off >= 0x28 && caller_off < 0x100 &&
-                (caller_off % 8) == 0) {
-              const uint32_t uoff = static_cast<uint32_t>(caller_off);
-              auto& sa = stack_args[uoff];
-              const uint32_t bits =
-                  op.size > 0 ? static_cast<uint32_t>(op.size) : 64U;
-              if (bits > sa.width_bits) {
-                sa.width_bits = bits;
-              }
-              if (st.insn.operand_count_visible >= 1 &&
-                  st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                  ZydisRegisterGetClass(st.operands[0].reg.value) ==
-                      ZYDIS_REGCLASS_XMM) {
-                sa.is_float = true;
-              }
-            }
+          if (rsp_valid) {
+            record_stack_arg_read(st, op, rsp_delta);
           }
         }
       }
@@ -602,6 +634,59 @@ FunctionSignature AnalyzeFunctionSignature(
     if (st.insn.meta.category == ZYDIS_CATEGORY_RET ||
         st.insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
       break;
+    }
+  }
+
+  // 3b. Body-wide stack argument scan using the Win64 fixed-frame invariant.
+  // After the prologue, RSP stays constant across branches and calls until an
+  // epilogue (provided no frame pointer / dynamic stack allocation is used).
+  std::optional<int64_t> fixed_frame_delta;
+  uint32_t prolog_end_rva = tracked_prolog_end_rva;
+  if (unwind.has_value() && !unwind->has_frame_reg && !has_dynamic_rsp) {
+    fixed_frame_delta = static_cast<int64_t>(unwind->stack_frame_size);
+    prolog_end_rva =
+        std::max(out.begin_rva + unwind->prolog_size, tracked_prolog_end_rva);
+  } else if (!has_dynamic_rsp && (!unwind.has_value() || !unwind->has_frame_reg)) {
+    fixed_frame_delta = rsp_delta;
+  }
+
+  if (fixed_frame_delta.has_value()) {
+    bool in_epilogue = false;
+    for (const auto& st : entry_steps) {
+      if (st.rva < prolog_end_rva) {
+        continue;
+      }
+      if ((st.insn.mnemonic == ZYDIS_MNEMONIC_AND ||
+           st.insn.mnemonic == ZYDIS_MNEMONIC_MOV) &&
+          st.insn.operand_count_visible >= 1 &&
+          st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+          st.operands[0].reg.value == ZYDIS_REGISTER_RSP) {
+        break;
+      }
+      if (st.insn.mnemonic == ZYDIS_MNEMONIC_SUB &&
+          st.insn.operand_count_visible >= 2 &&
+          st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+          st.operands[0].reg.value == ZYDIS_REGISTER_RSP) {
+        break;
+      }
+      if (st.insn.mnemonic == ZYDIS_MNEMONIC_POP ||
+          ((st.insn.mnemonic == ZYDIS_MNEMONIC_ADD ||
+            st.insn.mnemonic == ZYDIS_MNEMONIC_LEA) &&
+           st.insn.operand_count_visible >= 1 &&
+           st.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+           st.operands[0].reg.value == ZYDIS_REGISTER_RSP)) {
+        in_epilogue = true;
+      }
+      if (!in_epilogue && !IsSelfZeroing(st.insn, st.operands)) {
+        for (ZyanU8 i = 0; i < st.insn.operand_count_visible; ++i) {
+          record_stack_arg_read(st, st.operands[i], *fixed_frame_delta);
+        }
+      }
+      if (st.insn.meta.category == ZYDIS_CATEGORY_RET ||
+          st.insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+          st.insn.mnemonic == ZYDIS_MNEMONIC_INT3) {
+        in_epilogue = false;
+      }
     }
   }
 
@@ -681,13 +766,12 @@ FunctionSignature AnalyzeFunctionSignature(
     }
   }
 
-  // Append stack arguments (slot 4+).
-  int stack_slot = 4;
+  // Append stack arguments (slot 4+, mapped by true Win64 ABI stack offset).
   for (const auto& [off, sa] : stack_args) {
     char loc[32];
     std::snprintf(loc, sizeof(loc), "[rsp+0x%X]", off);
     FunctionArgInfo arg;
-    arg.slot_index = stack_slot++;
+    arg.slot_index = 4 + static_cast<int>((off - 0x28U) / 8U);
     arg.location = loc;
     arg.canonical_reg = "stack";
     arg.width_bits = sa.width_bits;

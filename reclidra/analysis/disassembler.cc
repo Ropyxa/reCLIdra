@@ -707,7 +707,7 @@ DisasmResult DisassembleFunction(const AnnotationContext& ctx, uint32_t rva,
   if (ctx.pdata != nullptr) {
     if (const auto* root = ctx.pdata->FindRootContaining(rva);
         root != nullptr) {
-      result.used_pdata = true;
+      result.used_pdata = root->HasPdata();
       const auto chunks = ctx.pdata->FindChunksForRoot(root->begin_rva);
       result.chunk_count =
           chunks.empty() ? 1U : static_cast<uint32_t>(chunks.size());

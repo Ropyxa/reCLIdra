@@ -40,7 +40,12 @@ namespace {
   if (active_path->count(canonical_rva) > 0) {
     node.is_cycle = true;
     node.size = QuickFunctionSize(ctx, canonical_rva);
-    node.from_pdata = (node.size > 0);
+    if (ctx.pdata != nullptr) {
+      if (const auto* root = ctx.pdata->FindRootContaining(canonical_rva);
+          root != nullptr) {
+        node.from_pdata = root->HasPdata();
+      }
+    }
     node.incoming_xrefs =
         static_cast<uint32_t>(FindXrefsTo(xrefs, canonical_rva).size());
     return node;

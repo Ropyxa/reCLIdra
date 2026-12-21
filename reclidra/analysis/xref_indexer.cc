@@ -420,6 +420,124 @@ std::vector<XrefRecord> BuildXrefIndex(const pe::PeImage& image,
   return xrefs;
 }
 
+size_t DiscoverLeafFunctions(const pe::PeImage& image,
+                             const std::vector<pe::ExportEntry>& exports,
+                             pe::PdataTable* pdata,
+                             std::vector<XrefRecord>* xrefs) {
+  if (pdata == nullptr || xrefs == nullptr) {
+    return 0;
+  }
+
+  std::vector<uint32_t> candidates;
+  auto consider_candidate = [&](uint32_t rva) {
+    if (!image.IsExecutableRva(rva)) {
+      return;
+    }
+    if (pdata->FindContaining(rva) != nullptr) {
+      return;
+    }
+    const auto first_byte = image.ReadU8(rva);
+    if (!first_byte.has_value() || *first_byte == 0xCC || *first_byte == 0x00) {
+      return;
+    }
+    candidates.push_back(rva);
+  };
+
+  for (const auto& ref : *xrefs) {
+    if (ref.type == XrefType::kCall || ref.type == XrefType::kPointer ||
+        (ref.type == XrefType::kJump && ref.from_func_idx != kNoFunction)) {
+      consider_candidate(ref.to_rva);
+    }
+  }
+  for (const auto& exp : exports) {
+    consider_candidate(exp.rva);
+  }
+
+  if (candidates.empty()) {
+    return 0;
+  }
+
+  std::sort(candidates.begin(), candidates.end());
+  candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                   candidates.end());
+
+  const auto& orig_funcs = pdata->functions();
+  std::vector<pe::FunctionEntry> merged;
+  merged.reserve(orig_funcs.size() + candidates.size());
+  merged.insert(merged.end(), orig_funcs.begin(), orig_funcs.end());
+
+  size_t discovered = 0;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const uint32_t start_rva = candidates[i];
+    const auto* sec = image.FindSectionByRva(start_rva);
+    if (sec == nullptr || !sec->IsExecutable()) {
+      continue;
+    }
+    const uint32_t sec_end = sec->virtual_address + sec->raw_size;
+    uint32_t hard_end = sec_end;
+
+    auto next_pdata = std::upper_bound(
+        orig_funcs.begin(), orig_funcs.end(), start_rva,
+        [](uint32_t addr, const pe::FunctionEntry& fn) {
+          return addr < fn.begin_rva;
+        });
+    if (next_pdata != orig_funcs.end() && next_pdata->begin_rva < hard_end) {
+      hard_end = next_pdata->begin_rva;
+    }
+    if (i + 1 < candidates.size() && candidates[i + 1] < hard_end) {
+      hard_end = candidates[i + 1];
+    }
+    if (hard_end <= start_rva) {
+      continue;
+    }
+
+    const size_t max_bytes =
+        std::min<size_t>(hard_end - start_rva, 4096U);
+    const uint32_t est_end =
+        EstimateLeafFunctionEnd(image, start_rva, max_bytes, 256);
+    const uint32_t end_rva = std::min(est_end, hard_end);
+    if (end_rva <= start_rva) {
+      continue;
+    }
+
+    merged.push_back(pe::FunctionEntry{
+        .begin_rva = start_rva,
+        .end_rva = end_rva,
+        .unwind_rva = 0,
+        .root_rva = start_rva,
+    });
+    ++discovered;
+  }
+
+  if (discovered == 0) {
+    return 0;
+  }
+
+  *pdata = pe::PdataTable::FromEntries(std::move(merged));
+  const auto& enriched_funcs = pdata->functions();
+
+  // Remap `from_func_idx` to the enriched table and prune newly-identified
+  // intra-function jumps inside discovered leaf functions.
+  size_t write_idx = 0;
+  for (size_t i = 0; i < xrefs->size(); ++i) {
+    auto rec = (*xrefs)[i];
+    if (rec.type != XrefType::kPointer) {
+      const auto idx = pdata->FindIndexContaining(rec.from_rva);
+      rec.from_func_idx = idx.value_or(kNoFunction);
+      if (rec.type == XrefType::kJump && rec.from_func_idx != kNoFunction) {
+        const auto& fn = enriched_funcs[rec.from_func_idx];
+        if (rec.to_rva > fn.begin_rva && rec.to_rva < fn.end_rva) {
+          continue;
+        }
+      }
+    }
+    (*xrefs)[write_idx++] = rec;
+  }
+  xrefs->resize(write_idx);
+
+  return discovered;
+}
+
 std::span<const XrefRecord> FindXrefsTo(const std::vector<XrefRecord>& xrefs,
                                         uint32_t to_rva) noexcept {
   auto lo = std::lower_bound(
@@ -443,6 +561,7 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
   }
 
   std::vector<pe::FunctionEntry> chunks;
+  bool found_bounds = false;
   if (ctx.pdata != nullptr) {
     if (const auto* root = ctx.pdata->FindRootContaining(rva);
         root != nullptr) {
@@ -452,8 +571,11 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
           idx.has_value()) {
         summary.func_idx = *idx;
       }
-      summary.from_pdata = true;
-      summary.unwind = pe::ParseUnwindInfo(*ctx.image, root->unwind_rva);
+      summary.from_pdata = root->HasPdata();
+      found_bounds = true;
+      if (root->HasPdata()) {
+        summary.unwind = pe::ParseUnwindInfo(*ctx.image, root->unwind_rva);
+      }
       chunks = ctx.pdata->FindChunksForRoot(root->begin_rva);
       if (chunks.empty()) {
         chunks.push_back(*root);
@@ -461,7 +583,7 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
       summary.chunk_count = static_cast<uint32_t>(chunks.size());
     }
   }
-  if (!summary.from_pdata) {
+  if (!found_bounds) {
     summary.begin_rva = rva;
     summary.end_rva = EstimateLeafFunctionEnd(*ctx.image, rva);
     if (summary.end_rva <= summary.begin_rva) {

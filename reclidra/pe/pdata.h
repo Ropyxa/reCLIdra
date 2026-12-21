@@ -29,12 +29,17 @@ struct FunctionEntry {
   [[nodiscard]] constexpr bool IsChainedChunk() const noexcept {
     return root_rva != 0 && root_rva != begin_rva;
   }
+
+  [[nodiscard]] constexpr bool HasPdata() const noexcept {
+    return unwind_rva != 0;
+  }
 };
 
 struct UnwindSummary {
   uint8_t version = 0;
   uint8_t flags = 0;
   uint8_t prolog_size = 0;
+  bool has_frame_reg = false;
   uint32_t stack_frame_size = 0;
   uint32_t handler_rva = 0;
   uint32_t chained_parent_rva = 0;

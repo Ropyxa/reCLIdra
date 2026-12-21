@@ -147,6 +147,7 @@ std::optional<UnwindSummary> ParseUnwindInfo(const PeImage& image,
         }
         break;
       case kUwopSetFpreg:
+        s.has_frame_reg = true;
         i += 1;
         break;
       case kUwopSaveNonvol:

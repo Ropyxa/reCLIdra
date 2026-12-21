@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "reclidra/analysis/disassembler.h"
+#include "reclidra/pe/exports.h"
 #include "reclidra/pe/pdata.h"
 #include "reclidra/pe/pe_image.h"
 
@@ -64,6 +65,15 @@ struct FunctionSummary {
 // sorted by `(to_rva, from_rva)`.
 [[nodiscard]] std::vector<XrefRecord> BuildXrefIndex(
     const pe::PeImage& image, const pe::PdataTable& pdata);
+
+// Discovers unpdata leaf functions in executable gaps from incoming call,
+// tail-jump, data-pointer (vtable/fnptr), and export targets, merges them into
+// `pdata` (with `unwind_rva == 0`), and remaps `from_func_idx` on `xrefs`.
+// Returns the number of discovered leaf functions.
+size_t DiscoverLeafFunctions(const pe::PeImage& image,
+                             const std::vector<pe::ExportEntry>& exports,
+                             pe::PdataTable* pdata,
+                             std::vector<XrefRecord>* xrefs);
 
 // Binary search for all XREFs targeting `to_rva` in a sorted XREF table.
 [[nodiscard]] std::span<const XrefRecord> FindXrefsTo(
