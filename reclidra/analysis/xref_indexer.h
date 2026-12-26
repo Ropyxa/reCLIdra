@@ -42,12 +42,25 @@ struct IndirectCallRef {
   std::vector<uint32_t> writer_targets;
 };
 
+struct FunctionAnalysisOptions {
+  bool merge_chaininfo = false;
+  bool skip_asserts = false;
+};
+
+struct FunctionChunkSpan {
+  uint32_t begin_rva = 0;
+  uint32_t end_rva = 0;
+};
+
 struct FunctionSummary {
   uint32_t begin_rva = 0;
   uint32_t end_rva = 0;
+  uint32_t total_size = 0;
   uint32_t func_idx = kNoFunction;
   uint32_t chunk_count = 1;
+  uint32_t skipped_assert_blocks = 0;
   bool from_pdata = false;
+  std::vector<FunctionChunkSpan> chunks;
   std::optional<pe::UnwindSummary> unwind;
   std::vector<XrefRecord> incoming;
   std::vector<uint32_t> callees;
@@ -84,7 +97,7 @@ size_t DiscoverLeafFunctions(const pe::PeImage& image,
 // for the function containing `rva`.
 [[nodiscard]] FunctionSummary AnalyzeFunction(
     const AnnotationContext& ctx, const std::vector<XrefRecord>& xrefs,
-    uint32_t rva);
+    uint32_t rva, const FunctionAnalysisOptions& options = {});
 
 }  // namespace reclidra::analysis
 

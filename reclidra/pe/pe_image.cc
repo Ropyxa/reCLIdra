@@ -6,9 +6,9 @@
 namespace reclidra::pe {
 namespace {
 
-constexpr uint16_t kDosMagic = 0x5A4DU;          // "MZ"
-constexpr uint32_t kPeSignature = 0x00004550U;   // "PE\0\0"
-constexpr uint16_t kPe32PlusMagic = 0x020BU;     // PE32+ (64-bit)
+constexpr uint16_t kDosMagic = 0x5A4DU;         // "MZ"
+constexpr uint32_t kPeSignature = 0x00004550U;  // "PE\0\0"
+constexpr uint16_t kPe32PlusMagic = 0x020BU;    // PE32+ (64-bit)
 constexpr uint16_t kMachineAmd64 = 0x8664U;
 
 template <typename T>
@@ -30,6 +30,46 @@ std::string SectionHeader::PermissionsString() const {
   perms.push_back(IsWritable() ? 'W' : '-');
   perms.push_back(IsExecutable() ? 'X' : '-');
   return perms;
+}
+
+std::optional<PeHeaderIdentity> PeekPeHeaderIdentity(
+    std::span<const uint8_t> header_prefix) noexcept {
+  if (header_prefix.size() < 0x40) {
+    return std::nullopt;
+  }
+  const auto mz = ReadLe<uint16_t>(header_prefix, 0);
+  if (!mz.has_value() || *mz != kDosMagic) {
+    return std::nullopt;
+  }
+  const auto e_lfanew = ReadLe<uint32_t>(header_prefix, 0x3C);
+  if (!e_lfanew.has_value()) {
+    return std::nullopt;
+  }
+  const size_t nt_off = *e_lfanew;
+  const auto pe_sig = ReadLe<uint32_t>(header_prefix, nt_off);
+  if (!pe_sig.has_value() || *pe_sig != kPeSignature) {
+    return std::nullopt;
+  }
+  const size_t file_hdr_off = nt_off + 4;
+  const auto machine = ReadLe<uint16_t>(header_prefix, file_hdr_off + 0);
+  const auto timestamp = ReadLe<uint32_t>(header_prefix, file_hdr_off + 4);
+  const auto opt_hdr_size = ReadLe<uint16_t>(header_prefix, file_hdr_off + 16);
+  if (!machine || !timestamp || !opt_hdr_size || *machine != kMachineAmd64) {
+    return std::nullopt;
+  }
+  const size_t opt_off = file_hdr_off + 20;
+  const auto opt_magic = ReadLe<uint16_t>(header_prefix, opt_off);
+  const auto image_base = ReadLe<uint64_t>(header_prefix, opt_off + 24);
+  const auto size_of_image = ReadLe<uint32_t>(header_prefix, opt_off + 56);
+  if (!opt_magic || *opt_magic != kPe32PlusMagic || !image_base ||
+      !size_of_image) {
+    return std::nullopt;
+  }
+  return PeHeaderIdentity{
+      .time_date_stamp = *timestamp,
+      .size_of_image = *size_of_image,
+      .image_base = *image_base,
+  };
 }
 
 std::optional<PeImage> PeImage::Parse(std::span<const uint8_t> raw_bytes,
@@ -85,7 +125,8 @@ std::optional<PeImage> PeImage::Parse(std::span<const uint8_t> raw_bytes,
   image.raw_ = raw_bytes;
   image.machine_ = *machine;
   image.time_date_stamp_ = *timestamp;
-  image.entry_point_rva_ = ReadLe<uint32_t>(raw_bytes, opt_off + 16).value_or(0);
+  image.entry_point_rva_ =
+      ReadLe<uint32_t>(raw_bytes, opt_off + 16).value_or(0);
   image.image_base_ = ReadLe<uint64_t>(raw_bytes, opt_off + 24).value_or(0);
   image.size_of_image_ = ReadLe<uint32_t>(raw_bytes, opt_off + 56).value_or(0);
   image.size_of_headers_ =
@@ -219,8 +260,8 @@ std::span<const uint8_t> PeImage::SliceAtRva(uint32_t rva,
     return raw_.subspan(file_off, len);
   }
   if (rva < size_of_headers_ && rva < raw_.size()) {
-    const size_t avail = std::min<size_t>(size_of_headers_ - rva,
-                                          raw_.size() - rva);
+    const size_t avail =
+        std::min<size_t>(size_of_headers_ - rva, raw_.size() - rva);
     return raw_.subspan(rva, std::min(max_len, avail));
   }
   return {};

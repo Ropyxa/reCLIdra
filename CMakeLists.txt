@@ -77,6 +77,8 @@ add_library(reclidra_pe STATIC
   reclidra/pe/exports.cc
   reclidra/pe/imports.h
   reclidra/pe/imports.cc
+  reclidra/pe/minidump.h
+  reclidra/pe/minidump.cc
   reclidra/pe/pdata.h
   reclidra/pe/pdata.cc
   reclidra/pe/pe_image.h
@@ -94,6 +96,8 @@ add_library(reclidra_analysis STATIC
   reclidra/analysis/call_graph.cc
   reclidra/analysis/class_layout.h
   reclidra/analysis/class_layout.cc
+  reclidra/analysis/crash_analyzer.h
+  reclidra/analysis/crash_analyzer.cc
   reclidra/analysis/disassembler.h
   reclidra/analysis/disassembler.cc
   reclidra/analysis/function_signature.h

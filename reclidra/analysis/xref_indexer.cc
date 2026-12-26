@@ -1,10 +1,10 @@
 #include "reclidra/analysis/xref_indexer.h"
 
+#include <Zydis/Zydis.h>
+
 #include <algorithm>
 #include <cstring>
 #include <unordered_set>
-
-#include <Zydis/Zydis.h>
 
 #include "reclidra/pe/relocs.h"
 
@@ -64,15 +64,15 @@ void CollectSlotWriteTargets(const AnnotationContext& ctx, uint32_t write_rva,
       }
       Step st;
       st.rva = cur_rva;
-      if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(
-              &decoder, &dctx, code.data() + off, code.size() - off,
-              &st.insn))) {
+      if (!ZYAN_SUCCESS(
+              ZydisDecoderDecodeInstruction(&decoder, &dctx, code.data() + off,
+                                            code.size() - off, &st.insn))) {
         ++off;
         continue;
       }
-      if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(
-              &decoder, &dctx, &st.insn, st.ops,
-              st.insn.operand_count_visible))) {
+      if (!ZYAN_SUCCESS(
+              ZydisDecoderDecodeOperands(&decoder, &dctx, &st.insn, st.ops,
+                                         st.insn.operand_count_visible))) {
         off += st.insn.length;
         continue;
       }
@@ -230,8 +230,8 @@ void ScanCodeRange(const pe::PeImage& image, ZydisDecoder* decoder,
     if ((insn.attributes & ZYDIS_ATTRIB_IS_RELATIVE) == 0) {
       continue;
     }
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(
-            decoder, &ctx, &insn, operands, insn.operand_count_visible))) {
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(decoder, &ctx, &insn, operands,
+                                                 insn.operand_count_visible))) {
       continue;
     }
 
@@ -320,11 +320,10 @@ std::vector<XrefRecord> BuildXrefIndex(const pe::PeImage& image,
     const uint32_t sec_begin = sec.virtual_address;
     const uint32_t sec_end = sec_begin + static_cast<uint32_t>(code.size());
 
-    auto it = std::lower_bound(
-        funcs.begin(), funcs.end(), sec_begin,
-        [](const pe::FunctionEntry& fn, uint32_t addr) {
-          return fn.end_rva <= addr;
-        });
+    auto it = std::lower_bound(funcs.begin(), funcs.end(), sec_begin,
+                               [](const pe::FunctionEntry& fn, uint32_t addr) {
+                                 return fn.end_rva <= addr;
+                               });
 
     uint32_t cursor = sec_begin;
     for (; it != funcs.end() && it->begin_rva < sec_end; ++it) {
@@ -405,17 +404,16 @@ std::vector<XrefRecord> BuildXrefIndex(const pe::PeImage& image,
     }
   }
 
-  std::sort(xrefs.begin(), xrefs.end(),
-            [](const XrefRecord& a, const XrefRecord& b) {
-              if (a.to_rva != b.to_rva) {
-                return a.to_rva < b.to_rva;
-              }
-              if (a.from_rva != b.from_rva) {
-                return a.from_rva < b.from_rva;
-              }
-              return static_cast<uint8_t>(a.type) <
-                     static_cast<uint8_t>(b.type);
-            });
+  std::sort(
+      xrefs.begin(), xrefs.end(), [](const XrefRecord& a, const XrefRecord& b) {
+        if (a.to_rva != b.to_rva) {
+          return a.to_rva < b.to_rva;
+        }
+        if (a.from_rva != b.from_rva) {
+          return a.from_rva < b.from_rva;
+        }
+        return static_cast<uint8_t>(a.type) < static_cast<uint8_t>(b.type);
+      });
 
   return xrefs;
 }
@@ -476,11 +474,11 @@ size_t DiscoverLeafFunctions(const pe::PeImage& image,
     const uint32_t sec_end = sec->virtual_address + sec->raw_size;
     uint32_t hard_end = sec_end;
 
-    auto next_pdata = std::upper_bound(
-        orig_funcs.begin(), orig_funcs.end(), start_rva,
-        [](uint32_t addr, const pe::FunctionEntry& fn) {
-          return addr < fn.begin_rva;
-        });
+    auto next_pdata =
+        std::upper_bound(orig_funcs.begin(), orig_funcs.end(), start_rva,
+                         [](uint32_t addr, const pe::FunctionEntry& fn) {
+                           return addr < fn.begin_rva;
+                         });
     if (next_pdata != orig_funcs.end() && next_pdata->begin_rva < hard_end) {
       hard_end = next_pdata->begin_rva;
     }
@@ -491,8 +489,7 @@ size_t DiscoverLeafFunctions(const pe::PeImage& image,
       continue;
     }
 
-    const size_t max_bytes =
-        std::min<size_t>(hard_end - start_rva, 4096U);
+    const size_t max_bytes = std::min<size_t>(hard_end - start_rva, 4096U);
     const uint32_t est_end =
         EstimateLeafFunctionEnd(image, start_rva, max_bytes, 256);
     const uint32_t end_rva = std::min(est_end, hard_end);
@@ -554,7 +551,8 @@ std::span<const XrefRecord> FindXrefsTo(const std::vector<XrefRecord>& xrefs,
 
 FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
                                 const std::vector<XrefRecord>& xrefs,
-                                uint32_t rva) {
+                                uint32_t rva,
+                                const FunctionAnalysisOptions& options) {
   FunctionSummary summary;
   if (ctx.image == nullptr) {
     return summary;
@@ -576,7 +574,8 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
       if (root->HasPdata()) {
         summary.unwind = pe::ParseUnwindInfo(*ctx.image, root->unwind_rva);
       }
-      chunks = ctx.pdata->FindChunksForRoot(root->begin_rva);
+      chunks =
+          CollectFunctionChunks(ctx, root->begin_rva, options.merge_chaininfo);
       if (chunks.empty()) {
         chunks.push_back(*root);
       }
@@ -595,6 +594,16 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
     });
   }
 
+  for (const auto& ch : chunks) {
+    if (ch.end_rva > ch.begin_rva) {
+      summary.total_size += (ch.end_rva - ch.begin_rva);
+      summary.chunks.push_back(FunctionChunkSpan{
+          .begin_rva = ch.begin_rva,
+          .end_rva = ch.end_rva,
+      });
+    }
+  }
+
   // Gather incoming XREFs to function entry.
   const auto inc = FindXrefsTo(xrefs, summary.begin_rva);
   summary.incoming.assign(inc.begin(), inc.end());
@@ -611,8 +620,6 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
   ZydisDecoder decoder;
   ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
   ZydisDecoderContext dctx;
-  ZydisDecodedInstruction insn;
-  ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
 
   std::unordered_set<uint32_t> seen_callees;
   std::unordered_set<uint32_t> seen_indirect_calls;
@@ -631,24 +638,126 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
       continue;
     }
 
+    struct DecInsn {
+      uint32_t rva = 0;
+      ZydisDecodedInstruction insn{};
+      ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+      bool has_ops = false;
+    };
+    std::vector<DecInsn> dec_list;
     size_t offset = 0;
     while (offset < code.size()) {
-      const ZyanStatus st = ZydisDecoderDecodeInstruction(
-          &decoder, &dctx, code.data() + offset, code.size() - offset, &insn);
+      DecInsn di;
+      const ZyanStatus st =
+          ZydisDecoderDecodeInstruction(&decoder, &dctx, code.data() + offset,
+                                        code.size() - offset, &di.insn);
       if (!ZYAN_SUCCESS(st)) {
         ++offset;
         continue;
       }
-      const uint32_t cur_rva = ch.begin_rva + static_cast<uint32_t>(offset);
-      offset += insn.length;
+      di.rva = ch.begin_rva + static_cast<uint32_t>(offset);
+      offset += di.insn.length;
+      if ((di.insn.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0 ||
+          di.insn.mnemonic == ZYDIS_MNEMONIC_INT) {
+        di.has_ops = ZYAN_SUCCESS(ZydisDecoderDecodeOperands(
+            &decoder, &dctx, &di.insn, di.ops, di.insn.operand_count_visible));
+      }
+      dec_list.push_back(di);
+    }
 
-      if ((insn.attributes & ZYDIS_ATTRIB_IS_RELATIVE) == 0) {
+    std::vector<bool> skip_mask(dec_list.size(), false);
+    if (options.skip_asserts && !dec_list.empty()) {
+      std::unordered_set<uint32_t> leaders;
+      leaders.insert(dec_list[0].rva);
+      for (const auto& di : dec_list) {
+        const auto cat = di.insn.meta.category;
+        if (di.has_ops && (cat == ZYDIS_CATEGORY_COND_BR ||
+                           cat == ZYDIS_CATEGORY_UNCOND_BR)) {
+          for (ZyanU8 oi = 0; oi < di.insn.operand_count_visible; ++oi) {
+            if (di.ops[oi].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                di.ops[oi].imm.is_relative) {
+              ZyanU64 tva = 0;
+              if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(
+                      &di.insn, &di.ops[oi], ctx.image->image_base() + di.rva,
+                      &tva))) {
+                if (const auto trva = ctx.image->VaToRva(tva);
+                    trva.has_value()) {
+                  leaders.insert(*trva);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      auto is_trap = [](const DecInsn& di) {
+        const uint64_t imm0 =
+            (di.has_ops && di.insn.operand_count_visible >= 1 &&
+             di.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                ? di.ops[0].imm.value.u
+                : 0ULL;
+        return IsAssertTerminatorMnemonic(
+            static_cast<uint16_t>(di.insn.mnemonic), imm0);
+      };
+
+      std::vector<size_t> starts;
+      for (size_t i = 0; i < dec_list.size(); ++i) {
+        bool is_s = (i == 0) || (leaders.count(dec_list[i].rva) > 0);
+        if (!is_s && i > 0) {
+          const auto pcat = dec_list[i - 1].insn.meta.category;
+          if (pcat == ZYDIS_CATEGORY_COND_BR ||
+              pcat == ZYDIS_CATEGORY_UNCOND_BR || pcat == ZYDIS_CATEGORY_RET ||
+              is_trap(dec_list[i - 1])) {
+            is_s = true;
+          }
+        }
+        if (is_s) {
+          starts.push_back(i);
+        }
+      }
+
+      const bool is_primary = (ch.begin_rva == summary.begin_rva);
+      for (size_t bi = 0; bi < starts.size(); ++bi) {
+        const size_t b0 = starts[bi];
+        const size_t b1 =
+            (bi + 1 < starts.size()) ? starts[bi + 1] : dec_list.size();
+        if (b1 <= b0 || (b1 - b0) > 32) continue;
+        if (is_primary && b0 == 0 && starts.size() == 1) continue;
+        if (!is_trap(dec_list[b1 - 1])) continue;
+        bool has_escape = false;
+        for (size_t k = b0; k + 1 < b1; ++k) {
+          const auto cat = dec_list[k].insn.meta.category;
+          if (cat == ZYDIS_CATEGORY_COND_BR ||
+              cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_RET) {
+            has_escape = true;
+            break;
+          }
+        }
+        if (has_escape) continue;
+        for (size_t k = b0; k < b1; ++k) {
+          skip_mask[k] = true;
+        }
+        const bool pure_cc_pad =
+            (b1 - b0 == 1 &&
+             dec_list[b1 - 1].insn.mnemonic == ZYDIS_MNEMONIC_INT3 &&
+             leaders.count(dec_list[b0].rva) == 0);
+        if (!pure_cc_pad) {
+          ++summary.skipped_assert_blocks;
+        }
+      }
+    }
+
+    for (size_t idx_i = 0; idx_i < dec_list.size(); ++idx_i) {
+      if (skip_mask[idx_i]) {
         continue;
       }
-      if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(
-              &decoder, &dctx, &insn, operands, insn.operand_count_visible))) {
+      const auto& di = dec_list[idx_i];
+      if ((di.insn.attributes & ZYDIS_ATTRIB_IS_RELATIVE) == 0 || !di.has_ops) {
         continue;
       }
+      const uint32_t cur_rva = di.rva;
+      const auto& insn = di.insn;
+      const auto* operands = di.ops;
 
       const uint64_t runtime_va = ctx.image->image_base() + cur_rva;
       for (ZyanU8 i = 0; i < insn.operand_count_visible; ++i) {
@@ -662,8 +771,8 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
         }
 
         ZyanU64 target_va = 0;
-        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &op, runtime_va,
-                                                   &target_va))) {
+        if (!ZYAN_SUCCESS(
+                ZydisCalcAbsoluteAddress(&insn, &op, runtime_va, &target_va))) {
           continue;
         }
         const auto target_rva = ctx.image->VaToRva(target_va);
@@ -689,9 +798,9 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
         }
 
         const XrefType xtype = ClassifyInstructionXref(insn, op);
-        if (is_rip_mem && (xtype == XrefType::kCall ||
-                           (xtype == XrefType::kJump &&
-                            !is_in_this_function(t)))) {
+        if (is_rip_mem &&
+            (xtype == XrefType::kCall ||
+             (xtype == XrefType::kJump && !is_in_this_function(t)))) {
           if (seen_indirect_calls.insert(t).second) {
             IndirectCallRef icall;
             icall.slot_rva = t;
@@ -720,10 +829,10 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
                 continue;
               }
               uint32_t writer_rva = wref.from_rva;
-              if (ctx.pdata != nullptr &&
-                  wref.from_func_idx != kNoFunction &&
+              if (ctx.pdata != nullptr && wref.from_func_idx != kNoFunction &&
                   wref.from_func_idx < ctx.pdata->functions().size()) {
-                writer_rva = ctx.pdata->functions()[wref.from_func_idx].begin_rva;
+                writer_rva =
+                    ctx.pdata->functions()[wref.from_func_idx].begin_rva;
               }
               if (seen_writers.insert(writer_rva).second) {
                 icall.writer_funcs.push_back(writer_rva);

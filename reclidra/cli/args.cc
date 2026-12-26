@@ -67,6 +67,37 @@ namespace {
       out.show_args = true;
     } else if (tok == "--primary-only") {
       out.primary_only = true;
+    } else if (tok == "--exact" || tok == "-e") {
+      out.exact = true;
+    } else if (tok == "--merge-chaininfo") {
+      out.merge_chaininfo = true;
+    } else if (tok == "--skip-asserts") {
+      out.skip_asserts = true;
+    } else if (tok == "--range" || tok == "-r") {
+      if (i + 1 >= tokens.size()) {
+        return fail("Missing value for " + tok);
+      }
+      out.slot_range = tokens[++i];
+      uint32_t first_s = 0;
+      uint32_t last_s = 0;
+      if (!ParseSlotRange(out.slot_range, &first_s, &last_s)) {
+        return fail("Invalid slot range for " + tok + ": " + out.slot_range +
+                    " (expected A..B or A)");
+      }
+    } else if (tok == "--class") {
+      if (i + 1 >= tokens.size()) {
+        return fail("Missing value for --class");
+      }
+      out.class_filter = tokens[++i];
+    } else if (tok == "--thread") {
+      if (i + 1 >= tokens.size()) {
+        return fail("Missing value for --thread");
+      }
+      const auto val = base::ParseU64(tokens[++i]);
+      if (!val.has_value()) {
+        return fail("Invalid integer for --thread: " + tokens[i]);
+      }
+      out.thread_id = static_cast<uint32_t>(*val);
     } else if (tok == "--limit" || tok == "-n") {
       if (i + 1 >= tokens.size()) {
         return fail("Missing value for " + tok);
@@ -202,6 +233,51 @@ namespace {
 
 }  // namespace
 
+bool ParseSlotRange(std::string_view spec, uint32_t* first_out,
+                    uint32_t* last_out) noexcept {
+  while (!spec.empty() && (spec.front() == ' ' || spec.front() == '\t')) {
+    spec.remove_prefix(1);
+  }
+  while (!spec.empty() && (spec.back() == ' ' || spec.back() == '\t')) {
+    spec.remove_suffix(1);
+  }
+  if (spec.empty()) {
+    return false;
+  }
+
+  std::string_view lhs;
+  std::string_view rhs;
+  if (const size_t dots = spec.find(".."); dots != std::string_view::npos) {
+    lhs = spec.substr(0, dots);
+    rhs = spec.substr(dots + 2);
+  } else if (const size_t dash = spec.find('-');
+             dash != std::string_view::npos) {
+    lhs = spec.substr(0, dash);
+    rhs = spec.substr(dash + 1);
+  } else if (const size_t colon = spec.find(':');
+             colon != std::string_view::npos) {
+    lhs = spec.substr(0, colon);
+    rhs = spec.substr(colon + 1);
+  } else {
+    const auto single = base::ParseU64(spec);
+    if (!single.has_value() || *single > 0xFFFFU) {
+      return false;
+    }
+    if (first_out != nullptr) *first_out = static_cast<uint32_t>(*single);
+    if (last_out != nullptr) *last_out = static_cast<uint32_t>(*single);
+    return true;
+  }
+
+  const auto a = base::ParseU64(lhs);
+  const auto b = base::ParseU64(rhs);
+  if (!a.has_value() || !b.has_value() || *a > *b || *b > 0xFFFFU) {
+    return false;
+  }
+  if (first_out != nullptr) *first_out = static_cast<uint32_t>(*a);
+  if (last_out != nullptr) *last_out = static_cast<uint32_t>(*b);
+  return true;
+}
+
 std::optional<ParsedArgs> ParseCliArgs(int argc, const char* const* argv,
                                        std::string* error_out) {
   std::vector<std::string> tokens;
@@ -225,9 +301,8 @@ std::vector<std::string> TokenizeCommandLine(std::string_view line) {
   std::vector<std::string> tokens;
   size_t i = 0;
   while (i < line.size()) {
-    while (i < line.size() &&
-           (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' ||
-            line[i] == '\n')) {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t' ||
+                               line[i] == '\r' || line[i] == '\n')) {
       ++i;
     }
     if (i >= line.size()) {
@@ -262,54 +337,103 @@ std::vector<std::string> TokenizeCommandLine(std::string_view line) {
 }
 
 std::string UsageText() {
-  return
-      "reCLIdra - Offline x64 PE Reverse-Engineering CLI (C++20 + Zydis)\n"
-      "\n"
-      "Usage:\n"
-      "  reclidra <command> <full_path_to_exe> [args...] [options...]\n"
-      "\n"
-      "Commands:\n"
-      "  info   <exe>                     PE headers, sections, PDB, index stats\n"
-      "  index  <exe> [--rebuild]         Build or rebuild .rcidx cache\n"
-      "  str    <exe> <query>             Search ASCII/UTF-16 strings [-i] [-x]\n"
-      "  rtti   <exe> <pattern>           Search MSVC RTTI classes/VTables [-i] [-s] [--base] [--exclude]\n"
-      "  slots  <exe> <vtable_rva>        Inspect VTable slots [-c N]\n"
-      "  xrefs  <exe> <rva>               Incoming XREFs [-t all|call|jmp|read|write|lea|data|ptr] [-a]\n"
-      "  func   <exe> <rva>               Function summary (callers/callees/indirect/strings/unwind)\n"
-      "  sig    <exe> <rva>               x64 ABI signature recovery & SafetyHook prologue check\n"
-      "  callgraph <exe> <rva>            Recursive call tree [--depth N] [--min-size B]\n"
-      "  disasm <exe> <rva>               Annotated disasm (whole .pdata func or -c N)\n"
-      "  context <exe> <rva>              Unified function context bundle (disasm+xrefs+args+rtti)\n"
-      "  layout <exe> <class_or_vtable>   Reconstruct C++ class fields from constructors & vtable\n"
-      "  diff   <old_exe> <new_exe>       Compare RTTI VTables & strings between two binaries\n"
-      "  find   <exe> <hex_pattern>       Scan hex pattern ('48 89 ?? 24') [--section]\n"
-      "  bytes  <exe> <rva> [len]         Hex + ASCII dump (default len: 64)\n"
-      "  sym    <exe> <list|set|del|clear> Manage user symbol overlay (symbols.json)\n"
-      "  shell  <exe>                     Interactive REPL keeping index in RAM\n"
-      "  mcp    <exe>                     Run stdio MCP server keeping index in RAM\n"
-      "\n"
-      "Global Options:\n"
-      "  --json                           Emit machine-readable JSON\n"
-      "  --limit, -n <N>                  Max list items (default: 50, 0 = all)\n"
-      "  --offset <N>                     Skip first N list items\n"
-      "  --count, -c <N>                  Instruction or slot count\n"
-      "  --max-insns <N>                  Max instructions for full-func disasm (400)\n"
-      "  --max-xrefs <N>                  Max incoming XREFs in context bundle (25)\n"
-      "  --icase, -i                      Case-insensitive match (str, rtti, layout)\n"
-      "  --xrefs, -x                      Include XREFs for matched strings (str)\n"
-      "  --slots, -s                      Include VTable slots preview (rtti)\n"
-      "  --args, -a                       Recover call arguments (rcx/rdx/r8/r9) in xrefs\n"
-      "  --type, -t <kind>                XREF filter: all|call|jmp|read|write|lea|data|ptr\n"
-      "  --base <ClassName>               Filter RTTI classes inheriting from base class (rtti)\n"
-      "  --exclude <glob1,glob2>          Exclude RTTI classes matching comma-separated globs (rtti)\n"
-      "  --primary-only                   Show only primary VTables (vtable_offset == 0) (rtti)\n"
-      "  --depth, -d <N>                  Max recursion depth for callgraph (default: 2)\n"
-      "  --min-size <B>                   Min function size in bytes for callgraph callees (default: 0)\n"
-      "  --section <name>                 Section filter for find (default: exec, * = all)\n"
-      "  --no-cache                       Do not read or write .rcidx cache\n"
-      "  --rebuild                        Force rebuild of .rcidx cache\n"
-      "  --cache-dir <dir>                Override cache root (<reclidra>/cache/)\n"
-      "  --symbols <path>                 Override user symbols.json overlay path\n";
+  return "reCLIdra - Offline x64 PE Reverse-Engineering CLI (C++20 + Zydis)\n"
+         "\n"
+         "Usage:\n"
+         "  reclidra <command> <full_path_to_exe> [args...] [options...]\n"
+         "\n"
+         "Commands:\n"
+         "  info      <exe>                  PE headers, sections, PDB, index "
+         "stats\n"
+         "  exports   <exe> [query]          List/search PE exports [-i] "
+         "[--exact]\n"
+         "  index     <exe> [--rebuild]      Build or rebuild .rcidx cache\n"
+         "  str       <exe> <query>          Search ASCII/UTF-16 strings [-i] "
+         "[-x]\n"
+         "  rtti      <exe> <pattern>        Search MSVC RTTI classes/VTables "
+         "[-i] [-s] [--exact]\n"
+         "  slots     <exe> <class_or_rva>   Inspect VTable slots [-c N] [-r "
+         "A..B]\n"
+         "  xrefs     <exe> <rva>            Incoming XREFs [-t "
+         "all|call|jmp|read|write|lea|data|ptr] [-a]\n"
+         "  func      <exe> <rva>            Function summary "
+         "[--merge-chaininfo] [--skip-asserts]\n"
+         "  sig       <exe> <rva>            x64 ABI signature recovery & "
+         "SafetyHook prologue check\n"
+         "  callgraph <exe> <rva>            Recursive call tree [--depth N] "
+         "[--min-size B]\n"
+         "  disasm    <exe> <rva>            Annotated disasm "
+         "[--merge-chaininfo] [--skip-asserts]\n"
+         "  context   <exe> <rva>            Unified function context bundle "
+         "(disasm+xrefs+args+rtti)\n"
+         "  layout    <exe> <class_or_rva>   Reconstruct C++ class fields from "
+         "constructors & vtable\n"
+         "  diff      <old_exe> <new_exe>    Compare RTTI VTables & strings, "
+         "or --class <Name>\n"
+         "  crash     <exe> <minidump.dmp>   Analyze Windows .dmp crash (or: "
+         "crash <minidump.dmp> [exe])\n"
+         "  find      <exe> <hex_pattern>    Scan hex pattern ('48 89 ?? 24') "
+         "[--section]\n"
+         "  bytes     <exe> <rva> [len]      Hex + ASCII dump (default len: "
+         "64)\n"
+         "  sym       <exe> <list|set|del|clear> Manage user symbol overlay "
+         "(symbols.json)\n"
+         "  shell     <exe>                  Interactive REPL keeping index in "
+         "RAM\n"
+         "  mcp       <exe>                  Run stdio MCP server keeping "
+         "index in RAM\n"
+         "\n"
+         "Global Options:\n"
+         "  --json                           Emit machine-readable JSON\n"
+         "  --limit, -n <N>                  Max list items (default: 50, 0 = "
+         "all)\n"
+         "  --offset <N>                     Skip first N list items\n"
+         "  --count, -c <N>                  Instruction or slot count\n"
+         "  --range, -r <A..B>               Inclusive VTable slot index range "
+         "(slots)\n"
+         "  --max-insns <N>                  Max instructions for full-func "
+         "disasm (400)\n"
+         "  --max-xrefs <N>                  Max incoming XREFs in context "
+         "bundle (25)\n"
+         "  --icase, -i                      Case-insensitive match (str, "
+         "rtti, exports, slots, layout)\n"
+         "  --exact, -e                      Exact name match instead of "
+         "substring (rtti, exports, slots)\n"
+         "  --xrefs, -x                      Include XREFs for matched strings "
+         "(str)\n"
+         "  --slots, -s                      Include VTable slots preview "
+         "(rtti)\n"
+         "  --args, -a                       Recover call arguments (rcx..r9 + "
+         "stack) in xrefs\n"
+         "  --type, -t <kind>                XREF filter: "
+         "all|call|jmp|read|write|lea|data|ptr\n"
+         "  --base <ClassName>               Filter RTTI classes inheriting "
+         "from base class (rtti)\n"
+         "  --exclude <glob1,glob2>          Exclude RTTI classes matching "
+         "comma-separated globs (rtti)\n"
+         "  --primary-only                   Show only primary VTables "
+         "(vtable_offset == 0) (rtti)\n"
+         "  --merge-chaininfo                Merge split .pdata continuations "
+         "across cold islands\n"
+         "  --skip-asserts                   Omit int3/__fastfail debug-assert "
+         "blocks (disasm, func)\n"
+         "  --class <ClassName>              Structural layout & VTable slot "
+         "diff for a class (diff)\n"
+         "  --thread <TID>                   Inspect specific thread ID in "
+         "minidump (crash)\n"
+         "  --depth, -d <N>                  Max recursion depth for callgraph "
+         "(default: 2)\n"
+         "  --min-size <B>                   Min function size in bytes for "
+         "callgraph callees (default: 0)\n"
+         "  --section <name>                 Section filter for find (default: "
+         "exec, * = all)\n"
+         "  --no-cache                       Do not read or write .rcidx "
+         "cache\n"
+         "  --rebuild                        Force rebuild of .rcidx cache\n"
+         "  --cache-dir <dir>                Override cache root "
+         "(<reclidra>/cache/)\n"
+         "  --symbols <path>                 Override user symbols.json "
+         "overlay path\n";
 }
 
 }  // namespace reclidra::cli

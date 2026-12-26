@@ -39,6 +39,8 @@ struct UnwindSummary {
   uint8_t version = 0;
   uint8_t flags = 0;
   uint8_t prolog_size = 0;
+  uint8_t frame_reg = 0;
+  uint32_t frame_reg_offset = 0;
   bool has_frame_reg = false;
   uint32_t stack_frame_size = 0;
   uint32_t handler_rva = 0;
@@ -48,8 +50,8 @@ struct UnwindSummary {
 
 // Parses x64 .xdata UNWIND_INFO at `unwind_rva` (stack frame size, saved
 // non-volatile registers, exception handler RVA, chained parent RVA).
-[[nodiscard]] std::optional<UnwindSummary> ParseUnwindInfo(
-    const PeImage& image, uint32_t unwind_rva);
+[[nodiscard]] std::optional<UnwindSummary> ParseUnwindInfo(const PeImage& image,
+                                                           uint32_t unwind_rva);
 
 // Sorted table of x64 RUNTIME_FUNCTION entries from the PE Exception Directory.
 class PdataTable {

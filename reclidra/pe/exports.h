@@ -29,6 +29,11 @@ struct PdbInfo {
 [[nodiscard]] const ExportEntry* FindExportByRva(
     const std::vector<ExportEntry>& exports, uint32_t rva) noexcept;
 
+// Binary search in a sorted `exports` list for the nearest export with
+// `entry.rva <= rva` (useful for `ExportName+0xOffset` crash symbolization).
+[[nodiscard]] const ExportEntry* FindNearestExport(
+    const std::vector<ExportEntry>& exports, uint32_t rva) noexcept;
+
 // Parses CodeView RSDS PDB debug info from the PE Debug Directory, if present.
 [[nodiscard]] std::optional<PdbInfo> ParsePdbInfo(const PeImage& image);
 

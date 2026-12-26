@@ -21,6 +21,11 @@ class Session {
   [[nodiscard]] static std::optional<Session> Open(
       std::string_view target_exe_path, std::string* error_out = nullptr);
 
+  // Creates a targetless session (used e.g. when inspecting a minidump whose
+  // main executable is not present locally).
+  [[nodiscard]] static Session CreateTargetless();
+
+  [[nodiscard]] bool has_image() const noexcept { return file_.is_open(); }
   [[nodiscard]] const std::string& target_path() const noexcept {
     return target_path_;
   }
@@ -39,25 +44,33 @@ class Session {
       const noexcept {
     return symbols_;
   }
-  [[nodiscard]] std::unordered_map<uint32_t, std::string>& mutable_symbols()
-      noexcept {
+  [[nodiscard]] std::unordered_map<uint32_t, std::string>&
+  mutable_symbols() noexcept {
     return symbols_;
   }
   [[nodiscard]] const std::string& symbols_path() const noexcept {
     return symbols_path_;
   }
 
+  // Checks whether `target_path_` changed on disk (by file size, mtime, or PE
+  // header TimeDateStamp/SizeOfImage). If changed, re-maps the updated PE and
+  // reloads/rebuilds the in-memory index if one was already loaded.
+  bool RefreshIfStale(const cache::IndexOptions& options,
+                      std::string* notice_out = nullptr,
+                      std::string* warning_out = nullptr);
+
   // Ensures the BinaryIndex is loaded in RAM (or forces a rebuild).
   void EnsureIndex(const cache::IndexOptions& options,
                    std::string* warning_out = nullptr);
 
-  // Ensures user symbol overlay (`symbols.json`) is loaded into RAM.
+  // Ensures user symbol overlay (`symbols.json`) is loaded into RAM (reloading
+  // automatically if modified on disk).
   void EnsureSymbols(std::string_view cache_dir_override = "",
                      std::string_view symbols_path_override = "",
                      std::string* warning_out = nullptr);
 
   // Persists the current in-memory symbol overlay to `symbols_path_`.
-  [[nodiscard]] bool SaveSymbols(std::string* error_out = nullptr) const;
+  [[nodiscard]] bool SaveSymbols(std::string* error_out = nullptr);
 
  private:
   std::string target_path_;
@@ -68,6 +81,7 @@ class Session {
   std::string cache_path_;
   std::unordered_map<uint32_t, std::string> symbols_;
   std::string symbols_path_;
+  std::optional<base::FileFingerprint> symbols_fingerprint_;
   bool symbols_loaded_ = false;
 };
 

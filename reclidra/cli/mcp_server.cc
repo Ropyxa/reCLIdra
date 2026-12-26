@@ -92,20 +92,35 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
                   {});
 
   WriteToolSchema(
-      jw, "reclidra_str",
-      "Search ASCII/UTF-16 strings (substring or glob *).",
-      {{"query", "string", "Substring or glob pattern"},
+      jw, "reclidra_exports",
+      "List or search PE Export Directory entries (or resolve Export+0xOffset "
+      "into exact RVA).",
+      {{"query", "string",
+        "Optional export name, glob, #ordinal, RVA, or Export+0xOffset"},
+       {"target", "string",
+        "Optional path to another DLL/EXE (defaults to session target)"},
+       {"exact", "boolean", "Exact export name match"},
        {"icase", "boolean", "Case-insensitive"},
-       {"xrefs", "boolean", "Include code XREFs"},
        {"limit", "integer", "Max results (default 50)"},
        {"offset", "integer", "Skip first N results"},
        {"json", "boolean", "Return JSON with pagination status"}},
-      {"query"});
+      {});
+
+  WriteToolSchema(jw, "reclidra_str",
+                  "Search ASCII/UTF-16 strings (substring or glob *).",
+                  {{"query", "string", "Substring or glob pattern"},
+                   {"icase", "boolean", "Case-insensitive"},
+                   {"xrefs", "boolean", "Include code XREFs"},
+                   {"limit", "integer", "Max results (default 50)"},
+                   {"offset", "integer", "Skip first N results"},
+                   {"json", "boolean", "Return JSON with pagination status"}},
+                  {"query"});
 
   WriteToolSchema(
       jw, "reclidra_rtti",
       "Search MSVC RTTI classes & VTables with optional base/exclude filters.",
-      {{"pattern", "string", "Class name substring or glob (*)"},
+      {{"pattern", "string", "Class name substring, exact name, or glob (*)"},
+       {"exact", "boolean", "Exact class name match only"},
        {"base", "string", "Filter by base class name in hierarchy"},
        {"exclude", "string", "Comma-separated exclude globs"},
        {"primary_only", "boolean", "Only primary VTables (vtable_offset == 0)"},
@@ -118,9 +133,14 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       {"pattern"});
 
   WriteToolSchema(
-      jw, "reclidra_slots", "Inspect VTable slots at vtable_rva.",
-      {{"vtable_rva", "string", "Hex RVA or VA of VTable"},
+      jw, "reclidra_slots",
+      "Inspect VTable slots by hex RVA/VA or RTTI class name.",
+      {{"vtable_rva", "string",
+        "Hex RVA/VA of VTable or RTTI class name (e.g. COnActionDataBase)"},
+       {"range", "string", "Optional inclusive slot range, e.g. '20..24'"},
        {"count", "integer", "Max slot count"},
+       {"exact", "boolean", "Exact class name match"},
+       {"icase", "boolean", "Case-insensitive class name match"},
        {"json", "boolean", "Return JSON"}},
       {"vtable_rva"});
 
@@ -140,6 +160,10 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       "Function summary: bounds, unwind, callers, callees, indirect .data "
       "calls, imports, strings, VTables.",
       {{"rva", "string", "Function hex RVA or VA"},
+       {"merge_chaininfo", "boolean",
+        "Follow split zero-prolog continuation blocks across cold islands"},
+       {"skip_asserts", "boolean",
+        "Exclude cold int3/__fastfail assert blocks from summary"},
        {"limit", "integer", "Max list items"},
        {"json", "boolean", "Return JSON"}},
       {"rva"});
@@ -168,6 +192,10 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       {{"rva", "string", "Start hex RVA or VA"},
        {"count", "integer", "Fixed instruction count (overrides whole func)"},
        {"max_insns", "integer", "Cap for full-function disasm (default 400)"},
+       {"merge_chaininfo", "boolean",
+        "Merge split zero-prolog continuation chunks across cold islands"},
+       {"skip_asserts", "boolean",
+        "Omit cold int3/__fastfail debug-assert blocks"},
        {"json", "boolean", "Return JSON with status/next_call"}},
       {"rva"});
 
@@ -178,6 +206,10 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       {{"rva", "string", "Function hex RVA or VA"},
        {"max_insns", "integer", "Max instructions (default 400)"},
        {"max_xrefs", "integer", "Max incoming XREFs (default 25)"},
+       {"merge_chaininfo", "boolean",
+        "Merge split zero-prolog continuation chunks"},
+       {"skip_asserts", "boolean",
+        "Omit cold int3/__fastfail debug-assert blocks"},
        {"json", "boolean", "Return JSON with status/next_call"}},
       {"rva"});
 
@@ -186,9 +218,40 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       "Reconstruct C++ class fields from constructors & VTable methods.",
       {{"query", "string", "Class name or VTable RVA"},
        {"icase", "boolean", "Case-insensitive"},
+       {"exact", "boolean", "Exact class name match"},
        {"count", "integer", "Max methods to scan (default 64)"},
        {"json", "boolean", "Return JSON"}},
       {"query"});
+
+  WriteToolSchema(
+      jw, "reclidra_diff",
+      "Compare RTTI VTables & strings against another PE binary, or run a "
+      "structural layout & VTable slot code diff for a single class.",
+      {{"other_exe", "string",
+        "Full path to the second PE binary (compared against session target)"},
+       {"old_exe", "string",
+        "Optional explicit old PE path (defaults to session target)"},
+       {"class_name", "string",
+        "Optional RTTI class name for deep layout & VTable slot diff"},
+       {"icase", "boolean", "Case-insensitive class name match"},
+       {"exact", "boolean", "Exact class name match"},
+       {"limit", "integer", "Max list items (default 50)"},
+       {"offset", "integer", "Skip first N list items"},
+       {"json", "boolean", "Return JSON"}},
+      {"other_exe"});
+
+  WriteToolSchema(
+      jw, "reclidra_crash",
+      "Analyze a Windows x64 minidump (.dmp): exception record, thread "
+      "CONTEXT, RTTI/string register dereferencing, RIP disassembly, and "
+      "symbolized .pdata stack unwind.",
+      {{"dmp_path", "string", "Full path to the Windows minidump (.dmp) file"},
+       {"thread_id", "integer",
+        "Optional specific thread ID (defaults to crashed exception thread)"},
+       {"count", "integer", "Instructions to disassemble around RIP (12)"},
+       {"limit", "integer", "Max stack frames to unwind (default 48)"},
+       {"json", "boolean", "Return JSON"}},
+      {"dmp_path"});
 
   WriteToolSchema(
       jw, "reclidra_sym",
@@ -230,7 +293,7 @@ void ApplyExcludeString(std::string_view raw,
 
 void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
                      const base::JsonValue& req, const base::JsonValue* id,
-                     std::ostream& out) {
+                     std::ostream& out, std::ostream& log_err) {
   const auto* params = req.Find("params");
   if (params == nullptr || !params->IsObject()) {
     SendError(out, id, -32602, "Missing params object");
@@ -268,6 +331,21 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
   if (const auto v = arg_obj->GetBool("primary_only"); v.has_value()) {
     cmd.primary_only = *v;
   }
+  if (const auto v = arg_obj->GetBool("exact"); v.has_value()) {
+    cmd.exact = *v;
+  }
+  if (const auto v = arg_obj->GetBool("merge_chaininfo"); v.has_value()) {
+    cmd.merge_chaininfo = *v;
+  }
+  if (const auto v = arg_obj->GetBool("skip_asserts"); v.has_value()) {
+    cmd.skip_asserts = *v;
+  }
+  if (const auto v = arg_obj->GetString("range"); v.has_value()) {
+    cmd.slot_range = std::string(*v);
+  }
+  if (const auto v = arg_obj->GetString("class_name"); v.has_value()) {
+    cmd.class_filter = std::string(*v);
+  }
   if (const auto v = arg_obj->GetInt("limit"); v.has_value() && *v >= 0) {
     cmd.limit = static_cast<size_t>(*v);
   }
@@ -289,6 +367,9 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
   if (const auto v = arg_obj->GetInt("min_size"); v.has_value() && *v >= 0) {
     cmd.min_size = static_cast<uint32_t>(*v);
   }
+  if (const auto v = arg_obj->GetInt("thread_id"); v.has_value() && *v >= 0) {
+    cmd.thread_id = static_cast<uint32_t>(*v);
+  }
   if (const auto v = arg_obj->GetString("type"); v.has_value()) {
     cmd.xref_type = std::string(*v);
   }
@@ -299,8 +380,28 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
     ApplyExcludeString(*v, &cmd.exclude_globs);
   }
 
+  std::optional<Session> alt_session;
+  Session* active_session = &session;
+
   if (tool_name == "reclidra_info") {
     cmd.command = "info";
+  } else if (tool_name == "reclidra_exports") {
+    cmd.command = "exports";
+    if (const auto t = arg_obj->GetString("target");
+        t.has_value() && !t->empty() && *t != session.target_path()) {
+      std::string open_err;
+      alt_session = Session::Open(*t, &open_err);
+      if (!alt_session.has_value()) {
+        SendError(out, id, -32602, "Failed to open target: " + open_err);
+        return;
+      }
+      active_session = &(*alt_session);
+      cmd.target_exe = active_session->target_path();
+    }
+    if (const auto q = arg_obj->GetString("query");
+        q.has_value() && !q->empty()) {
+      cmd.positional.emplace_back(*q);
+    }
   } else if (tool_name == "reclidra_str") {
     cmd.command = "str";
     if (const auto q = arg_obj->GetString("query"); q.has_value()) {
@@ -351,6 +452,28 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
     if (const auto q = arg_obj->GetString("query"); q.has_value()) {
       cmd.positional.emplace_back(*q);
     }
+  } else if (tool_name == "reclidra_diff") {
+    cmd.command = "diff";
+    if (const auto old_p = arg_obj->GetString("old_exe");
+        old_p.has_value() && !old_p->empty() &&
+        *old_p != session.target_path()) {
+      std::string open_err;
+      alt_session = Session::Open(*old_p, &open_err);
+      if (!alt_session.has_value()) {
+        SendError(out, id, -32602, "Failed to open old_exe: " + open_err);
+        return;
+      }
+      active_session = &(*alt_session);
+      cmd.target_exe = active_session->target_path();
+    }
+    if (const auto other = arg_obj->GetString("other_exe"); other.has_value()) {
+      cmd.positional.emplace_back(*other);
+    }
+  } else if (tool_name == "reclidra_crash") {
+    cmd.command = "crash";
+    if (const auto p = arg_obj->GetString("dmp_path"); p.has_value()) {
+      cmd.positional.emplace_back(*p);
+    }
   } else if (tool_name == "reclidra_sym") {
     cmd.command = "sym";
     if (const auto a = arg_obj->GetString("action"); a.has_value()) {
@@ -369,7 +492,10 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
 
   std::ostringstream cmd_out;
   std::ostringstream cmd_err;
-  const int rc = ExecuteCommand(session, cmd, cmd_out, cmd_err);
+  const int rc = ExecuteCommand(*active_session, cmd, cmd_out, cmd_err);
+  if (!cmd_err.str().empty()) {
+    log_err << "[reclidra-mcp] " << cmd_err.str() << std::flush;
+  }
 
   std::string text = cmd_out.str();
   if (rc != 0 && !cmd_err.str().empty()) {
@@ -509,13 +635,12 @@ int RunMcpServer(Session& session, const ParsedArgs& startup_args,
     }
 
     if (method == "tools/call") {
-      HandleToolsCall(session, startup_args, *req, id, out);
+      HandleToolsCall(session, startup_args, *req, id, out, err);
       continue;
     }
 
     if (id != nullptr) {
-      SendError(out, id, -32601,
-                "Method not found: " + std::string(method));
+      SendError(out, id, -32601, "Method not found: " + std::string(method));
     }
   }
   return 0;

@@ -46,8 +46,8 @@ constexpr uint8_t kUwopPushMachframe = 10;
   if ((flags & kUnwFlagChaininfo) == 0) {
     return std::nullopt;
   }
-  const uint32_t aligned_codes = (static_cast<uint32_t>(*count_of_codes) + 1U) &
-                                 ~1U;
+  const uint32_t aligned_codes =
+      (static_cast<uint32_t>(*count_of_codes) + 1U) & ~1U;
   const uint32_t chained_rf_rva = unwind_rva + 4U + aligned_codes * 2U;
   return image.ReadU32(chained_rf_rva);
 }
@@ -114,6 +114,11 @@ std::optional<UnwindSummary> ParseUnwindInfo(const PeImage& image,
   s.flags = static_cast<uint8_t>((header[0] >> 3) & 0x1F);
   s.prolog_size = header[1];
   const uint8_t count = header[2];
+  s.frame_reg = static_cast<uint8_t>(header[3] & 0x0F);
+  s.frame_reg_offset = static_cast<uint32_t>((header[3] >> 4) & 0x0F) * 16U;
+  if (s.frame_reg != 0) {
+    s.has_frame_reg = true;
+  }
 
   const uint32_t aligned_codes = (static_cast<uint32_t>(count) + 1U) & ~1U;
   const auto codes = image.SliceAtRva(unwind_rva + 4U, count * 2U);
@@ -177,8 +182,8 @@ std::optional<UnwindSummary> ParseUnwindInfo(const PeImage& image,
 
   const uint32_t trailer_rva = unwind_rva + 4U + aligned_codes * 2U;
   if ((s.flags & kUnwFlagChaininfo) != 0) {
-    s.chained_parent_rva = ReadChainedParentBeginRva(image, unwind_rva)
-                               .value_or(0);
+    s.chained_parent_rva =
+        ReadChainedParentBeginRva(image, unwind_rva).value_or(0);
   } else if ((s.flags & (kUnwFlagEhandler | kUnwFlagUhandler)) != 0) {
     s.handler_rva = image.ReadU32(trailer_rva).value_or(0);
   }
@@ -242,6 +247,30 @@ PdataTable PdataTable::FromEntries(std::vector<FunctionEntry> entries) {
   }
   entries.erase(write_it, entries.end());
 
+  // Normalize `root_rva` when a chained RUNTIME_FUNCTION pointed mid-prologue
+  // inside a root function entry rather than its exact `begin_rva`.
+  for (auto& e : entries) {
+    for (int hop = 0; hop < 8 && e.root_rva != e.begin_rva; ++hop) {
+      auto it = std::upper_bound(entries.begin(), entries.end(), e.root_rva,
+                                 [](uint32_t addr, const FunctionEntry& fn) {
+                                   return addr < fn.begin_rva;
+                                 });
+      if (it == entries.begin()) {
+        break;
+      }
+      --it;
+      if (!it->Contains(e.root_rva)) {
+        break;
+      }
+      const uint32_t next_root =
+          (it->root_rva != 0) ? it->root_rva : it->begin_rva;
+      if (next_root == e.root_rva) {
+        break;
+      }
+      e.root_rva = next_root;
+    }
+  }
+
   PdataTable table;
   table.functions_ = std::move(entries);
   return table;
@@ -252,11 +281,10 @@ std::optional<uint32_t> PdataTable::FindIndexContaining(
   if (functions_.empty()) {
     return std::nullopt;
   }
-  auto it = std::upper_bound(
-      functions_.begin(), functions_.end(), rva,
-      [](uint32_t addr, const FunctionEntry& entry) {
-        return addr < entry.begin_rva;
-      });
+  auto it = std::upper_bound(functions_.begin(), functions_.end(), rva,
+                             [](uint32_t addr, const FunctionEntry& entry) {
+                               return addr < entry.begin_rva;
+                             });
   if (it == functions_.begin()) {
     return std::nullopt;
   }
@@ -302,11 +330,10 @@ std::vector<FunctionEntry> PdataTable::FindChunksForRoot(
 }
 
 const FunctionEntry* PdataTable::FindExact(uint32_t begin_rva) const noexcept {
-  auto it = std::lower_bound(
-      functions_.begin(), functions_.end(), begin_rva,
-      [](const FunctionEntry& entry, uint32_t addr) {
-        return entry.begin_rva < addr;
-      });
+  auto it = std::lower_bound(functions_.begin(), functions_.end(), begin_rva,
+                             [](const FunctionEntry& entry, uint32_t addr) {
+                               return entry.begin_rva < addr;
+                             });
   if (it != functions_.end() && it->begin_rva == begin_rva) {
     return &(*it);
   }

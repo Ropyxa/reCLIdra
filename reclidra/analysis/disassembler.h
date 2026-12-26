@@ -43,12 +43,20 @@ struct JumpTableInfo {
   std::vector<uint32_t> targets;
 };
 
+struct DisasmOptions {
+  size_t max_insns = 400;
+  bool merge_chaininfo = false;
+  bool skip_asserts = false;
+};
+
 struct DisasmResult {
   uint32_t start_rva = 0;
   uint32_t end_rva = 0;
   bool used_pdata = false;
   bool truncated = false;
   uint32_t chunk_count = 1;
+  uint32_t skipped_assert_blocks = 0;
+  uint32_t skipped_assert_insns = 0;
   std::vector<DisasmInstruction> instructions;
   std::vector<JumpTableInfo> jump_tables;
 };
@@ -86,20 +94,36 @@ struct VtableSlotInfo {
                                                size_t max_bytes = 256,
                                                size_t max_insns = 64);
 
+// Collects all `.pdata` chunks belonging to the root function at
+// `root_begin_rva`. When `merge_continuations` is true, also follows local
+// conditional branches, jump-table targets, and zero-prolog continuation blocks
+// across cold `int3`/`__fastfail` islands.
+[[nodiscard]] std::vector<pe::FunctionEntry> CollectFunctionChunks(
+    const AnnotationContext& ctx, uint32_t root_begin_rva,
+    bool merge_continuations = false);
+
+// Returns true if the instruction range `[insns[begin] .. insns[end])` is a
+// non-returning debug-assert / fastfail cold basic block ending in `int3`,
+// `ud2`, or `int 0x29`.
+[[nodiscard]] bool IsAssertTerminatorMnemonic(uint16_t zydis_mnemonic,
+                                              uint64_t imm0 = 0) noexcept;
+
 // Disassembles an entire `.pdata` function containing `rva` (including chained
 // UNW_FLAG_CHAININFO chunks), or a bounded leaf function starting at `rva`.
-[[nodiscard]] DisasmResult DisassembleFunction(const AnnotationContext& ctx,
-                                               uint32_t rva,
-                                               size_t max_insns = 400);
+[[nodiscard]] DisasmResult DisassembleFunction(
+    const AnnotationContext& ctx, uint32_t rva, size_t max_insns = 400,
+    const DisasmOptions& options = {});
 
 // Disassembles up to `count` instructions starting at `start_rva`.
 [[nodiscard]] DisasmResult DisassembleRange(const AnnotationContext& ctx,
                                             uint32_t start_rva, size_t count);
 
-// Inspects `count` slots of the VTable at `vtable_rva` (if `count == 0`, uses
-// RTTI slot count or walks valid executable slots up to 64).
+// Inspects `count` slots of the VTable at `vtable_rva` starting at
+// `start_slot` (if `count == 0`, uses RTTI slot count or walks valid executable
+// slots up to 64).
 [[nodiscard]] std::vector<VtableSlotInfo> AnalyzeVtableSlots(
-    const AnnotationContext& ctx, uint32_t vtable_rva, uint32_t count = 0);
+    const AnnotationContext& ctx, uint32_t vtable_rva, uint32_t count = 0,
+    uint32_t start_slot = 0);
 
 [[nodiscard]] const char* VtableSlotKindName(VtableSlotKind kind) noexcept;
 

@@ -48,8 +48,7 @@ struct SectionHeader {
   }
 
   [[nodiscard]] constexpr bool ContainsRva(uint32_t rva) const noexcept {
-    return rva >= virtual_address &&
-           (rva - virtual_address) < MappedSize();
+    return rva >= virtual_address && (rva - virtual_address) < MappedSize();
   }
 
   [[nodiscard]] constexpr bool IsExecutable() const noexcept {
@@ -66,6 +65,29 @@ struct SectionHeader {
 
   [[nodiscard]] std::string PermissionsString() const;
 };
+
+struct PeHeaderIdentity {
+  uint32_t time_date_stamp = 0;
+  uint32_t size_of_image = 0;
+  uint64_t image_base = 0;
+
+  [[nodiscard]] constexpr bool operator==(
+      const PeHeaderIdentity& other) const noexcept {
+    return time_date_stamp == other.time_date_stamp &&
+           size_of_image == other.size_of_image &&
+           image_base == other.image_base;
+  }
+  [[nodiscard]] constexpr bool operator!=(
+      const PeHeaderIdentity& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+// Extracts PE64 header identity fields (`TimeDateStamp`, `SizeOfImage`,
+// `ImageBase`) from a header prefix (typically the first 1024-4096 bytes)
+// without requiring section tables or the full image.
+[[nodiscard]] std::optional<PeHeaderIdentity> PeekPeHeaderIdentity(
+    std::span<const uint8_t> header_prefix) noexcept;
 
 // Offline PE64 image view backed by a raw file byte span.
 class PeImage {

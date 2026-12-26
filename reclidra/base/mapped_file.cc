@@ -37,10 +37,9 @@ namespace {
   if (wide.empty()) {
     return {};
   }
-  const int needed =
-      WideCharToMultiByte(CP_UTF8, 0, wide.data(),
-                          static_cast<int>(wide.size()), nullptr, 0, nullptr,
-                          nullptr);
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                         static_cast<int>(wide.size()), nullptr,
+                                         0, nullptr, nullptr);
   if (needed <= 0) {
     return {};
   }
@@ -79,11 +78,13 @@ MappedFile::MappedFile(MappedFile&& other) noexcept
     : file_handle_(other.file_handle_),
       mapping_handle_(other.mapping_handle_),
       view_(other.view_),
-      size_(other.size_) {
+      size_(other.size_),
+      fingerprint_(other.fingerprint_) {
   other.file_handle_ = nullptr;
   other.mapping_handle_ = nullptr;
   other.view_ = nullptr;
   other.size_ = 0;
+  other.fingerprint_ = {};
 }
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
@@ -93,10 +94,12 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
     mapping_handle_ = other.mapping_handle_;
     view_ = other.view_;
     size_ = other.size_;
+    fingerprint_ = other.fingerprint_;
     other.file_handle_ = nullptr;
     other.mapping_handle_ = nullptr;
     other.view_ = nullptr;
     other.size_ = 0;
+    other.fingerprint_ = {};
   }
   return *this;
 }
@@ -118,8 +121,7 @@ std::optional<MappedFile> MappedFile::Open(std::string_view utf8_path,
                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     if (error_out != nullptr) {
-      *error_out =
-          "Failed to open file: " + FormatWin32Error(GetLastError());
+      *error_out = "Failed to open file: " + FormatWin32Error(GetLastError());
     }
     return std::nullopt;
   }
@@ -129,10 +131,10 @@ std::optional<MappedFile> MappedFile::Open(std::string_view utf8_path,
     const DWORD err = GetLastError();
     CloseHandle(file);
     if (error_out != nullptr) {
-      *error_out = file_size.QuadPart == 0
-                       ? "File is empty."
-                       : ("Failed to query file size: " +
-                          FormatWin32Error(err));
+      *error_out =
+          file_size.QuadPart == 0
+              ? "File is empty."
+              : ("Failed to query file size: " + FormatWin32Error(err));
     }
     return std::nullopt;
   }
@@ -159,11 +161,22 @@ std::optional<MappedFile> MappedFile::Open(std::string_view utf8_path,
     return std::nullopt;
   }
 
+  FILETIME write_ft{};
+  uint64_t ticks = 0;
+  if (GetFileTime(file, nullptr, nullptr, &write_ft)) {
+    ticks = (static_cast<uint64_t>(write_ft.dwHighDateTime) << 32) |
+            static_cast<uint64_t>(write_ft.dwLowDateTime);
+  }
+
   MappedFile result;
   result.file_handle_ = file;
   result.mapping_handle_ = mapping;
   result.view_ = view;
   result.size_ = static_cast<size_t>(file_size.QuadPart);
+  result.fingerprint_ = FileFingerprint{
+      .file_size = static_cast<uint64_t>(file_size.QuadPart),
+      .last_write_ticks = ticks,
+  };
   return result;
 #else
   (void)utf8_path;
@@ -190,14 +203,88 @@ void MappedFile::Close() noexcept {
   }
 #endif
   size_ = 0;
+  fingerprint_ = {};
+}
+
+std::optional<FileFingerprint> QueryFileFingerprint(
+    std::string_view utf8_path) noexcept {
+#ifdef _WIN32
+  const std::wstring wide_path = Utf8ToWide(utf8_path);
+  if (wide_path.empty()) {
+    return std::nullopt;
+  }
+  WIN32_FILE_ATTRIBUTE_DATA attr{};
+  if (!GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard, &attr)) {
+    return std::nullopt;
+  }
+  if ((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return std::nullopt;
+  }
+  const uint64_t fsize = (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) |
+                         static_cast<uint64_t>(attr.nFileSizeLow);
+  const uint64_t ticks =
+      (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
+      static_cast<uint64_t>(attr.ftLastWriteTime.dwLowDateTime);
+  return FileFingerprint{
+      .file_size = fsize,
+      .last_write_ticks = ticks,
+  };
+#else
+  std::error_code ec;
+  const std::filesystem::path p(utf8_path);
+  const auto sz = std::filesystem::file_size(p, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  const auto wt = std::filesystem::last_write_time(p, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  return FileFingerprint{
+      .file_size = static_cast<uint64_t>(sz),
+      .last_write_ticks = static_cast<uint64_t>(wt.time_since_epoch().count()),
+  };
+#endif
+}
+
+std::optional<std::vector<uint8_t>> ReadFilePrefix(std::string_view utf8_path,
+                                                   size_t max_bytes) {
+#ifdef _WIN32
+  const std::wstring wide_path = Utf8ToWide(utf8_path);
+  if (wide_path.empty()) {
+    return std::nullopt;
+  }
+  HANDLE file =
+      CreateFileW(wide_path.c_str(), GENERIC_READ,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> buf(max_bytes);
+  DWORD bytes_read = 0;
+  const DWORD to_read =
+      static_cast<DWORD>(max_bytes > 0x7FFFFFFFU ? 0x7FFFFFFFU : max_bytes);
+  const BOOL ok = ReadFile(file, buf.data(), to_read, &bytes_read, nullptr);
+  CloseHandle(file);
+  if (!ok) {
+    return std::nullopt;
+  }
+  buf.resize(bytes_read);
+  return buf;
+#else
+  (void)utf8_path;
+  (void)max_bytes;
+  return std::nullopt;
+#endif
 }
 
 std::string GetExecutableDirectory() {
 #ifdef _WIN32
   std::wstring buf(MAX_PATH, L'\0');
   for (;;) {
-    const DWORD len = GetModuleFileNameW(nullptr, buf.data(),
-                                         static_cast<DWORD>(buf.size()));
+    const DWORD len =
+        GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     if (len == 0) {
       return ".";
     }
@@ -247,8 +334,8 @@ std::optional<std::string> GetEnvVar(std::string_view name) {
     return std::nullopt;
   }
   std::wstring val(needed, L'\0');
-  const DWORD written = GetEnvironmentVariableW(wname.c_str(), val.data(),
-                                                needed);
+  const DWORD written =
+      GetEnvironmentVariableW(wname.c_str(), val.data(), needed);
   if (written == 0) {
     return std::nullopt;
   }

@@ -23,6 +23,9 @@ struct ParsedArgs {
   bool show_slots = false;
   bool show_args = false;
   bool primary_only = false;
+  bool exact = false;
+  bool merge_chaininfo = false;
+  bool skip_asserts = false;
   bool help = false;
 
   size_t limit = 50;
@@ -32,13 +35,21 @@ struct ParsedArgs {
   size_t max_xrefs = 25;
   size_t depth = 2;
   uint32_t min_size = 0;
+  std::optional<uint32_t> thread_id;
   std::string xref_type = "all";
   std::string section_filter;
   std::string base_filter;
+  std::string slot_range;
+  std::string class_filter;
   std::vector<std::string> exclude_globs;
   std::string cache_dir;
   std::string symbols_path;
 };
+
+// Parses a slot range string (`"20..24"`, `"20-24"`, `"20:24"`, or `"20"`)
+// into inclusive `[first_slot, last_slot]`.
+[[nodiscard]] bool ParseSlotRange(std::string_view spec, uint32_t* first_out,
+                                  uint32_t* last_out) noexcept;
 
 // Parses top-level argv: `reclidra <command> <target_exe> [args...] [flags]`.
 [[nodiscard]] std::optional<ParsedArgs> ParseCliArgs(

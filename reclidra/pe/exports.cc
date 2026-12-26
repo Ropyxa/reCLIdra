@@ -29,30 +29,41 @@ std::vector<ExportEntry> ParseExports(const PeImage& image) {
     return {};
   }
 
-  std::vector<ExportEntry> exports;
+  const uint32_t capped_funcs = std::min<uint32_t>(*num_functions, 131072U);
   const uint32_t capped_names = std::min<uint32_t>(*num_names, 131072U);
-  exports.reserve(capped_names);
+  std::vector<std::string> ord_names(capped_funcs);
 
   for (uint32_t i = 0; i < capped_names; ++i) {
     const auto name_ptr = image.ReadU32(*names_rva + i * 4);
     const auto ord_idx = image.ReadU16(*ordinals_rva + i * 2);
-    if (!name_ptr || !ord_idx || *ord_idx >= *num_functions) {
+    if (!name_ptr || !ord_idx || *ord_idx >= capped_funcs) {
       continue;
     }
-    const auto fn_rva = image.ReadU32(*funcs_rva + (*ord_idx) * 4);
-    if (!fn_rva) {
+    if (ord_names[*ord_idx].empty()) {
+      ord_names[*ord_idx] = image.ReadCString(*name_ptr, 260).value_or("");
+    }
+  }
+
+  std::vector<ExportEntry> exports;
+  exports.reserve(capped_funcs);
+  for (uint32_t idx = 0; idx < capped_funcs; ++idx) {
+    const auto fn_rva = image.ReadU32(*funcs_rva + idx * 4);
+    if (!fn_rva.has_value() || *fn_rva == 0) {
       continue;
     }
     exports.push_back(ExportEntry{
         .rva = *fn_rva,
-        .ordinal = *ordinal_base + *ord_idx,
-        .name = image.ReadCString(*name_ptr, 260).value_or(""),
+        .ordinal = *ordinal_base + idx,
+        .name = std::move(ord_names[idx]),
     });
   }
 
   std::sort(exports.begin(), exports.end(),
             [](const ExportEntry& a, const ExportEntry& b) {
-              return a.rva < b.rva;
+              if (a.rva != b.rva) {
+                return a.rva < b.rva;
+              }
+              return a.ordinal < b.ordinal;
             });
   return exports;
 }
@@ -66,6 +77,27 @@ const ExportEntry* FindExportByRva(const std::vector<ExportEntry>& exports,
     return &(*it);
   }
   return nullptr;
+}
+
+const ExportEntry* FindNearestExport(const std::vector<ExportEntry>& exports,
+                                     uint32_t rva) noexcept {
+  if (exports.empty()) {
+    return nullptr;
+  }
+  auto it = std::upper_bound(
+      exports.begin(), exports.end(), rva,
+      [](uint32_t addr, const ExportEntry& entry) { return addr < entry.rva; });
+  if (it == exports.begin()) {
+    return nullptr;
+  }
+  --it;
+  // Prefer a named export if multiple exports share the exact same RVA.
+  const uint32_t match_rva = it->rva;
+  while (it != exports.begin() && (it - 1)->rva == match_rva &&
+         it->name.empty()) {
+    --it;
+  }
+  return &(*it);
 }
 
 std::optional<PdbInfo> ParsePdbInfo(const PeImage& image) {

@@ -1,12 +1,12 @@
 #include "reclidra/analysis/disassembler.h"
 
+#include <Zydis/Zydis.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_set>
-
-#include <Zydis/Zydis.h>
 
 #include "reclidra/base/hex.h"
 
@@ -52,15 +52,15 @@ namespace {
     const auto& op = operands[i];
     if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative) {
       ZyanU64 target_va = 0;
-      if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &op, runtime_addr,
-                                                &target_va))) {
+      if (ZYAN_SUCCESS(
+              ZydisCalcAbsoluteAddress(&insn, &op, runtime_addr, &target_va))) {
         return image.VaToRva(target_va);
       }
     } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
                op.mem.base == ZYDIS_REGISTER_RIP) {
       ZyanU64 target_va = 0;
-      if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &op, runtime_addr,
-                                                &target_va))) {
+      if (ZYAN_SUCCESS(
+              ZydisCalcAbsoluteAddress(&insn, &op, runtime_addr, &target_va))) {
         return image.VaToRva(target_va);
       }
     }
@@ -145,11 +145,10 @@ struct DecodedStep {
                step.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                step.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
                step.ops[1].mem.base == ZYDIS_REGISTER_RIP) {
-      const auto target = ExtractTargetRva(
-          image, step.insn, step.ops, image.image_base() + step.rva);
-      if (target.has_value() &&
-          (base_reg == ZYDIS_REGISTER_NONE ||
-           step.ops[0].reg.value == base_reg)) {
+      const auto target = ExtractTargetRva(image, step.insn, step.ops,
+                                           image.image_base() + step.rva);
+      if (target.has_value() && (base_reg == ZYDIS_REGISTER_NONE ||
+                                 step.ops[0].reg.value == base_reg)) {
         if (table_rva == 0) {
           table_rva = *target;
           base_rva = 0;
@@ -212,8 +211,50 @@ struct DecodedStep {
   };
 }
 
+bool IsAssertTerminator(const ZydisDecodedInstruction& insn,
+                        const ZydisDecodedOperand* ops) noexcept {
+  if (insn.mnemonic == ZYDIS_MNEMONIC_INT3 ||
+      insn.mnemonic == ZYDIS_MNEMONIC_UD2) {
+    return true;
+  }
+  if (insn.mnemonic == ZYDIS_MNEMONIC_INT && insn.operand_count_visible >= 1 &&
+      ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+      ops[0].imm.value.u == 0x29U) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsContinuationCandidate(const pe::PeImage& image,
+                                           const pe::FunctionEntry& cand,
+                                           uint32_t target_rva) {
+  if (!cand.HasPdata()) {
+    return true;
+  }
+  if (cand.IsChainedChunk()) {
+    return true;
+  }
+  if (target_rva > cand.begin_rva && target_rva < cand.end_rva) {
+    return true;
+  }
+  const auto unw = pe::ParseUnwindInfo(image, cand.unwind_rva);
+  if (!unw.has_value()) {
+    return false;
+  }
+  return unw->prolog_size == 0;
+}
+
+struct RawChunkInsn {
+  DisasmInstruction item;
+  ZydisDecodedInstruction zinsn{};
+  ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT]{};
+  bool valid_decode = false;
+};
+
 void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
                  uint32_t max_end_rva, size_t max_insns, bool stop_on_leaf_end,
+                 bool skip_asserts, bool is_primary_entry_chunk,
+                 std::unordered_set<uint32_t>* skipped_assert_targets,
                  DisasmResult* result) {
   if (ctx.image == nullptr || result->instructions.size() >= max_insns) {
     return;
@@ -227,9 +268,14 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
   const uint32_t sec_end = sec->virtual_address + sec->raw_size;
   const uint32_t hard_end =
       (max_end_rva > start_rva) ? std::min(max_end_rva, sec_end) : sec_end;
-  const size_t max_bytes =
-      std::min<size_t>(hard_end - start_rva, remaining_budget * 15);
-  const auto code = ctx.image->SliceAtRva(start_rva, max_bytes);
+  // When `skip_asserts` is active on a bounded `.pdata` chunk, allow decoding
+  // extra bytes so stripped cold assert blocks do not prematurely starve
+  // `remaining_budget`.
+  const size_t byte_cap =
+      (skip_asserts && max_end_rva > start_rva)
+          ? std::min<size_t>(hard_end - start_rva, remaining_budget * 30 + 1024)
+          : std::min<size_t>(hard_end - start_rva, remaining_budget * 15);
+  const auto code = ctx.image->SliceAtRva(start_rva, byte_cap);
   if (code.empty()) {
     return;
   }
@@ -251,7 +297,12 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
   std::vector<DecodedStep> recent;
   recent.reserve(16);
 
-  while (offset < code.size() && result->instructions.size() < max_insns) {
+  std::vector<RawChunkInsn> raw_insns;
+  raw_insns.reserve(std::min<size_t>(remaining_budget + 64, 1024));
+  const size_t raw_cap =
+      skip_asserts ? (remaining_budget * 3 + 128) : remaining_budget;
+
+  while (offset < code.size() && raw_insns.size() < raw_cap) {
     const uint32_t cur_rva = start_rva + static_cast<uint32_t>(offset);
     if (max_end_rva > start_rva && cur_rva >= max_end_rva) {
       break;
@@ -264,12 +315,12 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
     const ZyanStatus st = ZydisDecoderDecodeFull(
         &decoder, code.data() + offset, code.size() - offset, &insn, operands);
     if (!ZYAN_SUCCESS(st)) {
-      DisasmInstruction bad;
-      bad.rva = cur_rva;
-      bad.length = 1;
-      bad.bytes_hex = base::FormatHexBytes(code.subspan(offset, 1));
-      bad.text = "db " + bad.bytes_hex;
-      result->instructions.push_back(std::move(bad));
+      RawChunkInsn bad;
+      bad.item.rva = cur_rva;
+      bad.item.length = 1;
+      bad.item.bytes_hex = base::FormatHexBytes(code.subspan(offset, 1));
+      bad.item.text = "db " + bad.item.bytes_hex;
+      raw_insns.push_back(std::move(bad));
       ++offset;
       continue;
     }
@@ -281,18 +332,22 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
       text_buf[0] = '\0';
     }
 
-    DisasmInstruction item;
-    item.rva = cur_rva;
-    item.length = insn.length;
-    item.bytes_hex = base::FormatHexBytes(code.subspan(offset, insn.length));
-    item.text = text_buf;
-    item.target_rva =
+    RawChunkInsn raw;
+    raw.valid_decode = true;
+    raw.zinsn = insn;
+    std::memcpy(raw.zops, operands, sizeof(operands));
+    raw.item.rva = cur_rva;
+    raw.item.length = insn.length;
+    raw.item.bytes_hex =
+        base::FormatHexBytes(code.subspan(offset, insn.length));
+    raw.item.text = text_buf;
+    raw.item.target_rva =
         ExtractTargetRva(*ctx.image, insn, operands, runtime_va);
 
     const bool is_branch = (insn.meta.category == ZYDIS_CATEGORY_COND_BR ||
                             insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR);
-    if (item.target_rva.has_value()) {
-      const uint32_t t = *item.target_rva;
+    if (raw.item.target_rva.has_value()) {
+      const uint32_t t = *raw.item.target_rva;
       const bool is_local_jump =
           is_branch && t >= start_rva &&
           (max_end_rva > start_rva ? t < max_end_rva : t < start_rva + 256U);
@@ -300,9 +355,9 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
         if (t > max_local_branch_target) {
           max_local_branch_target = t;
         }
-        item.comment = "loc_" + base::FormatRva(t).substr(2);
+        raw.item.comment = "loc_" + base::FormatRva(t).substr(2);
       } else {
-        item.comment = AnnotateTargetRva(ctx, t);
+        raw.item.comment = AnnotateTargetRva(ctx, t);
       }
     }
 
@@ -322,13 +377,14 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
       if (auto jt =
               TryDetectJumpTable(*ctx.image, recent, start_rva, max_end_rva);
           jt.has_value()) {
-        item.comment = "switch table " + base::FormatRva(jt->table_rva) + " (" +
-                       std::to_string(jt->targets.size()) + " cases)";
+        raw.item.comment = "switch table " + base::FormatRva(jt->table_rva) +
+                           " (" + std::to_string(jt->targets.size()) +
+                           " cases)";
         result->jump_tables.push_back(std::move(*jt));
       }
     }
 
-    result->instructions.push_back(std::move(item));
+    raw_insns.push_back(std::move(raw));
     offset += insn.length;
 
     if (stop_on_leaf_end) {
@@ -336,9 +392,9 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
                            insn.mnemonic == ZYDIS_MNEMONIC_INT3);
       const bool is_tail_jmp =
           (insn.mnemonic == ZYDIS_MNEMONIC_JMP &&
-           (!result->instructions.back().target_rva.has_value() ||
-            *result->instructions.back().target_rva < start_rva ||
-            *result->instructions.back().target_rva >= start_rva + 256U));
+           (!raw_insns.back().item.target_rva.has_value() ||
+            *raw_insns.back().item.target_rva < start_rva ||
+            *raw_insns.back().item.target_rva >= start_rva + 256U));
       if ((is_ret || is_tail_jmp) &&
           (start_rva + static_cast<uint32_t>(offset)) >
               max_local_branch_target) {
@@ -347,15 +403,113 @@ void DecodeChunk(const AnnotationContext& ctx, uint32_t start_rva,
     }
   }
 
-  const uint32_t chunk_end = start_rva + static_cast<uint32_t>(offset);
+  std::vector<bool> drop_mask(raw_insns.size(), false);
+  if (skip_asserts && !raw_insns.empty()) {
+    std::unordered_set<uint32_t> bb_leaders;
+    bb_leaders.insert(raw_insns[0].item.rva);
+    for (const auto& ri : raw_insns) {
+      if (!ri.valid_decode) continue;
+      const auto cat = ri.zinsn.meta.category;
+      if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) &&
+          ri.item.target_rva.has_value()) {
+        bb_leaders.insert(*ri.item.target_rva);
+      }
+    }
+    for (const auto& jt : result->jump_tables) {
+      for (uint32_t t : jt.targets) {
+        bb_leaders.insert(t);
+      }
+    }
+
+    std::vector<size_t> starts;
+    for (size_t i = 0; i < raw_insns.size(); ++i) {
+      bool is_start = (i == 0) || (bb_leaders.count(raw_insns[i].item.rva) > 0);
+      if (!is_start && i > 0 && raw_insns[i - 1].valid_decode) {
+        const auto pcat = raw_insns[i - 1].zinsn.meta.category;
+        if (pcat == ZYDIS_CATEGORY_COND_BR ||
+            pcat == ZYDIS_CATEGORY_UNCOND_BR || pcat == ZYDIS_CATEGORY_RET ||
+            IsAssertTerminator(raw_insns[i - 1].zinsn, raw_insns[i - 1].zops)) {
+          is_start = true;
+        }
+      }
+      if (is_start) {
+        starts.push_back(i);
+      }
+    }
+
+    for (size_t bi = 0; bi < starts.size(); ++bi) {
+      const size_t b0 = starts[bi];
+      const size_t b1 =
+          (bi + 1 < starts.size()) ? starts[bi + 1] : raw_insns.size();
+      if (b1 <= b0 || (b1 - b0) > 32) {
+        continue;
+      }
+      // Never strip the primary function entry block if it's the whole chunk.
+      if (is_primary_entry_chunk && b0 == 0 && starts.size() == 1) {
+        continue;
+      }
+      const auto& tail = raw_insns[b1 - 1];
+      if (!tail.valid_decode || !IsAssertTerminator(tail.zinsn, tail.zops)) {
+        continue;
+      }
+      bool has_escape = false;
+      for (size_t k = b0; k + 1 < b1; ++k) {
+        if (!raw_insns[k].valid_decode) continue;
+        const auto cat = raw_insns[k].zinsn.meta.category;
+        if (cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR ||
+            cat == ZYDIS_CATEGORY_RET) {
+          has_escape = true;
+          break;
+        }
+      }
+      if (has_escape) {
+        continue;
+      }
+      for (size_t k = b0; k < b1; ++k) {
+        drop_mask[k] = true;
+      }
+      // Do not count pure 1-byte `int3` alignment padding as an assert block,
+      // though still omit trailing `int3` padding after stripped cold blocks.
+      const bool pure_cc_pad =
+          (b1 - b0 == 1 && tail.zinsn.mnemonic == ZYDIS_MNEMONIC_INT3 &&
+           bb_leaders.count(tail.item.rva) == 0);
+      if (!pure_cc_pad) {
+        ++result->skipped_assert_blocks;
+        result->skipped_assert_insns += static_cast<uint32_t>(b1 - b0);
+        if (skipped_assert_targets != nullptr) {
+          skipped_assert_targets->insert(raw_insns[b0].item.rva);
+        }
+      }
+    }
+  }
+
+  uint32_t emitted_end = start_rva;
+  bool hit_budget = false;
+  for (size_t i = 0; i < raw_insns.size(); ++i) {
+    const uint32_t after_insn =
+        raw_insns[i].item.rva + raw_insns[i].item.length;
+    if (drop_mask[i]) {
+      emitted_end = std::max(emitted_end, after_insn);
+      continue;
+    }
+    if (result->instructions.size() >= max_insns) {
+      hit_budget = true;
+      break;
+    }
+    emitted_end = std::max(emitted_end, after_insn);
+    result->instructions.push_back(std::move(raw_insns[i].item));
+  }
+
+  const uint32_t chunk_end =
+      hit_budget ? emitted_end : (start_rva + static_cast<uint32_t>(offset));
   if (result->start_rva == 0) {
     result->start_rva = start_rva;
   }
   if (chunk_end > result->end_rva) {
     result->end_rva = chunk_end;
   }
-  if (max_end_rva > start_rva && chunk_end < max_end_rva &&
-      result->instructions.size() >= max_insns) {
+  if (hit_budget || (max_end_rva > start_rva && chunk_end < max_end_rva &&
+                     result->instructions.size() >= max_insns)) {
     result->truncated = true;
   }
 }
@@ -378,6 +532,41 @@ void MarkBranchTargets(DisasmResult* result) {
       ins.is_branch_target = true;
     }
   }
+}
+
+void FinalizeMultiChunkBranches(
+    const std::vector<pe::FunctionEntry>& chunks,
+    const std::unordered_set<uint32_t>& skipped_assert_targets,
+    DisasmResult* result) {
+  auto in_any_chunk = [&](uint32_t addr) {
+    for (const auto& ch : chunks) {
+      if (addr >= ch.begin_rva && addr < ch.end_rva) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::unordered_set<uint32_t> present_rvas;
+  present_rvas.reserve(result->instructions.size() + 8);
+  for (const auto& ins : result->instructions) {
+    present_rvas.insert(ins.rva);
+  }
+
+  for (auto& ins : result->instructions) {
+    if (!ins.target_rva.has_value()) {
+      continue;
+    }
+    const uint32_t t = *ins.target_rva;
+    if (skipped_assert_targets.count(t) > 0) {
+      ins.comment = "loc_" + base::FormatRva(t).substr(2) + " [assert skipped]";
+    } else if (!chunks.empty() && in_any_chunk(t) &&
+               present_rvas.count(t) > 0 &&
+               (ins.text.starts_with("j") || ins.text.starts_with("J"))) {
+      ins.comment = "loc_" + base::FormatRva(t).substr(2);
+    }
+  }
+  MarkBranchTargets(result);
 }
 
 void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
@@ -429,10 +618,9 @@ void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
   if (insn1.length < code.size()) {
     ZydisDecodedInstruction insn2;
     ZydisDecodedOperand ops2[ZYDIS_MAX_OPERAND_COUNT];
-    if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,
-                                            code.data() + insn1.length,
-                                            code.size() - insn1.length, &insn2,
-                                            ops2))) {
+    if (ZYAN_SUCCESS(
+            ZydisDecoderDecodeFull(&decoder, code.data() + insn1.length,
+                                   code.size() - insn1.length, &insn2, ops2))) {
       // Case 3: Multiple-inheritance adjustor thunk:
       // `sub/add rcx, disp; jmp target`.
       if ((insn1.mnemonic == ZYDIS_MNEMONIC_SUB ||
@@ -442,17 +630,17 @@ void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
           ops1[0].reg.value == ZYDIS_REGISTER_RCX &&
           ops1[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
           insn2.mnemonic == ZYDIS_MNEMONIC_JMP) {
-        const auto target = ExtractTargetRva(
-            image, insn2, ops2,
-            image.image_base() + slot->fn_rva + insn1.length);
+        const auto target =
+            ExtractTargetRva(image, insn2, ops2,
+                             image.image_base() + slot->fn_rva + insn1.length);
         if (target.has_value()) {
           const int64_t delta = (insn1.mnemonic == ZYDIS_MNEMONIC_SUB)
                                     ? -ops1[1].imm.value.s
                                     : ops1[1].imm.value.s;
           slot->kind = VtableSlotKind::kThunk;
           slot->thunk_target_rva = *target;
-          slot->summary = "adjustor(" + FormatSignedOffset(delta) + ") -> jmp " +
-                          base::FormatRva(*target);
+          slot->summary = "adjustor(" + FormatSignedOffset(delta) +
+                          ") -> jmp " + base::FormatRva(*target);
           return;
         }
       }
@@ -510,7 +698,8 @@ void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
           return;
         }
 
-        // Case 7: Constant return stub (`xor eax, eax; ret` / `mov eax, imm; ret`).
+        // Case 7: Constant return stub (`xor eax, eax; ret` / `mov eax, imm;
+        // ret`).
         if (insn1.mnemonic == ZYDIS_MNEMONIC_XOR ||
             insn1.mnemonic == ZYDIS_MNEMONIC_MOV) {
           ZydisFormatter formatter;
@@ -528,15 +717,16 @@ void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
     }
   }
 
-  // Case 8: Deleting destructor heuristic on slot 0 (`test dl, 1` or `and edx, 1`).
+  // Case 8: Deleting destructor heuristic on slot 0 (`test dl, 1` or `and edx,
+  // 1`).
   bool is_deleting_dtor = false;
   if (slot->index == 0) {
     size_t off = 0;
     for (int k = 0; k < 12 && off < code.size(); ++k) {
       ZydisDecodedInstruction ins;
       ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-      if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
-              &decoder, code.data() + off, code.size() - off, &ins, ops))) {
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data() + off,
+                                               code.size() - off, &ins, ops))) {
         break;
       }
       if ((ins.mnemonic == ZYDIS_MNEMONIC_TEST ||
@@ -560,9 +750,9 @@ void ClassifySlot(const AnnotationContext& ctx, VtableSlotInfo* slot) {
   }
 
   slot->kind = VtableSlotKind::kFunction;
-  std::string base_desc =
-      slot->fn_size > 0 ? ("size " + std::to_string(slot->fn_size) + "B")
-                        : "leaf/no-pdata";
+  std::string base_desc = slot->fn_size > 0
+                              ? ("size " + std::to_string(slot->fn_size) + "B")
+                              : "leaf/no-pdata";
   if (is_deleting_dtor) {
     slot->summary = "deleting dtor (" + base_desc + ")";
   } else {
@@ -663,8 +853,9 @@ uint32_t EstimateLeafFunctionEnd(const pe::PeImage& image, uint32_t start_rva,
     if (code[offset] == 0xCC && cur_rva >= max_local_target) {
       break;
     }
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
-            &decoder, code.data() + offset, code.size() - offset, &insn, ops))) {
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data() + offset,
+                                             code.size() - offset, &insn,
+                                             ops))) {
       ++offset;
       ++count;
       continue;
@@ -673,9 +864,9 @@ uint32_t EstimateLeafFunctionEnd(const pe::PeImage& image, uint32_t start_rva,
     const uint64_t runtime_va = image.image_base() + cur_rva;
     const bool is_branch = (insn.meta.category == ZYDIS_CATEGORY_COND_BR ||
                             insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR);
-    const auto target =
-        is_branch ? ExtractTargetRva(image, insn, ops, runtime_va)
-                  : std::nullopt;
+    const auto target = is_branch
+                            ? ExtractTargetRva(image, insn, ops, runtime_va)
+                            : std::nullopt;
     if (target.has_value() && *target >= start_rva &&
         *target < start_rva + static_cast<uint32_t>(code.size())) {
       if (*target > max_local_target) {
@@ -701,68 +892,243 @@ uint32_t EstimateLeafFunctionEnd(const pe::PeImage& image, uint32_t start_rva,
   return start_rva + static_cast<uint32_t>(offset);
 }
 
+bool IsAssertTerminatorMnemonic(uint16_t zydis_mnemonic,
+                                uint64_t imm0) noexcept {
+  if (zydis_mnemonic == ZYDIS_MNEMONIC_INT3 ||
+      zydis_mnemonic == ZYDIS_MNEMONIC_UD2) {
+    return true;
+  }
+  return zydis_mnemonic == ZYDIS_MNEMONIC_INT && imm0 == 0x29U;
+}
+
+std::vector<pe::FunctionEntry> CollectFunctionChunks(
+    const AnnotationContext& ctx, uint32_t root_begin_rva,
+    bool merge_continuations) {
+  std::vector<pe::FunctionEntry> chunks;
+  if (ctx.pdata == nullptr) {
+    return chunks;
+  }
+  chunks = ctx.pdata->FindChunksForRoot(root_begin_rva);
+  if (chunks.empty()) {
+    if (const auto* exact = ctx.pdata->FindExact(root_begin_rva);
+        exact != nullptr) {
+      chunks.push_back(*exact);
+    }
+  }
+  if (!merge_continuations || ctx.image == nullptr || chunks.empty()) {
+    return chunks;
+  }
+
+  std::unordered_set<uint32_t> seen_begins;
+  for (const auto& ch : chunks) {
+    seen_begins.insert(ch.begin_rva);
+  }
+
+  auto covers_rva = [&](uint32_t addr) {
+    for (const auto& ch : chunks) {
+      if (addr >= ch.begin_rva && addr < ch.end_rva) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ZydisDecoder decoder;
+  ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+  ZydisDecodedInstruction insn;
+  ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+
+  // Worklist expansion across branch-connected zero-prolog continuation blocks.
+  for (size_t qi = 0; qi < chunks.size() && chunks.size() < 32; ++qi) {
+    const pe::FunctionEntry cur = chunks[qi];
+    if (cur.end_rva <= cur.begin_rva) {
+      continue;
+    }
+    const auto code =
+        ctx.image->SliceAtRva(cur.begin_rva, cur.end_rva - cur.begin_rva);
+    if (code.empty()) {
+      continue;
+    }
+
+    std::vector<DecodedStep> recent;
+    recent.reserve(16);
+    std::vector<uint32_t> candidate_targets;
+
+    size_t off = 0;
+    while (off < code.size()) {
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
+              &decoder, code.data() + off, code.size() - off, &insn, ops))) {
+        ++off;
+        continue;
+      }
+      const uint32_t cur_rva = cur.begin_rva + static_cast<uint32_t>(off);
+      off += insn.length;
+
+      if (recent.size() >= 16) {
+        recent.erase(recent.begin());
+      }
+      DecodedStep st;
+      st.rva = cur_rva;
+      st.insn = insn;
+      std::memcpy(st.ops, ops, sizeof(ops));
+      recent.push_back(st);
+
+      const auto cat = insn.meta.category;
+      if (cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) {
+        if (const auto t = ExtractTargetRva(*ctx.image, insn, ops,
+                                            ctx.image->image_base() + cur_rva);
+            t.has_value() && !covers_rva(*t) &&
+            ctx.image->IsExecutableRva(*t)) {
+          // Exclude IAT import thunks.
+          if (ResolveIatThunk(ctx, *t) == nullptr) {
+            candidate_targets.push_back(*t);
+          }
+        }
+      }
+      if (insn.mnemonic == ZYDIS_MNEMONIC_JMP &&
+          insn.operand_count_visible >= 1 &&
+          ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        if (auto jt = TryDetectJumpTable(*ctx.image, recent, cur.begin_rva, 0);
+            jt.has_value()) {
+          for (uint32_t t : jt->targets) {
+            if (!covers_rva(t)) {
+              candidate_targets.push_back(t);
+            }
+          }
+        }
+      }
+    }
+
+    for (uint32_t t : candidate_targets) {
+      if (chunks.size() >= 32 || covers_rva(t)) {
+        continue;
+      }
+      if (const auto* cand_entry = ctx.pdata->FindContaining(t);
+          cand_entry != nullptr) {
+        if (!IsContinuationCandidate(*ctx.image, *cand_entry, t)) {
+          continue;
+        }
+        const uint32_t croot = cand_entry->root_rva != 0
+                                   ? cand_entry->root_rva
+                                   : cand_entry->begin_rva;
+        const auto sub_chunks = ctx.pdata->FindChunksForRoot(croot);
+        if (sub_chunks.empty()) {
+          if (seen_begins.insert(cand_entry->begin_rva).second) {
+            chunks.push_back(*cand_entry);
+          }
+        } else {
+          for (const auto& sc : sub_chunks) {
+            if (chunks.size() < 32 && seen_begins.insert(sc.begin_rva).second) {
+              chunks.push_back(sc);
+            }
+          }
+        }
+      } else {
+        // Unregistered gap block (e.g. cold island or un-pdata'd tail block).
+        const uint32_t est_end =
+            EstimateLeafFunctionEnd(*ctx.image, t, 512, 96);
+        if (est_end > t && seen_begins.insert(t).second) {
+          chunks.push_back(pe::FunctionEntry{
+              .begin_rva = t,
+              .end_rva = est_end,
+              .unwind_rva = 0,
+              .root_rva = root_begin_rva,
+          });
+        }
+      }
+    }
+  }
+
+  std::sort(chunks.begin(), chunks.end(),
+            [](const pe::FunctionEntry& a, const pe::FunctionEntry& b) {
+              return a.begin_rva < b.begin_rva;
+            });
+  return chunks;
+}
+
 DisasmResult DisassembleFunction(const AnnotationContext& ctx, uint32_t rva,
-                                 size_t max_insns) {
+                                 size_t max_insns,
+                                 const DisasmOptions& options) {
+  const size_t effective_max = (options.max_insns != 400 && max_insns == 400)
+                                   ? options.max_insns
+                                   : max_insns;
   DisasmResult result;
+  std::unordered_set<uint32_t> skipped_targets;
   if (ctx.pdata != nullptr) {
     if (const auto* root = ctx.pdata->FindRootContaining(rva);
         root != nullptr) {
       result.used_pdata = root->HasPdata();
-      const auto chunks = ctx.pdata->FindChunksForRoot(root->begin_rva);
+      auto chunks =
+          CollectFunctionChunks(ctx, root->begin_rva, options.merge_chaininfo);
       result.chunk_count =
           chunks.empty() ? 1U : static_cast<uint32_t>(chunks.size());
       if (chunks.empty()) {
-        DecodeChunk(ctx, root->begin_rva, root->end_rva, max_insns,
-                    /*stop_on_leaf_end=*/false, &result);
-      } else {
-        for (const auto& ch : chunks) {
-          DecodeChunk(ctx, ch.begin_rva, ch.end_rva, max_insns,
-                      /*stop_on_leaf_end=*/false, &result);
-          if (result.instructions.size() >= max_insns) {
-            break;
-          }
+        chunks.push_back(*root);
+      }
+      for (const auto& ch : chunks) {
+        const bool is_primary = (ch.begin_rva == root->begin_rva);
+        DecodeChunk(ctx, ch.begin_rva, ch.end_rva, effective_max,
+                    /*stop_on_leaf_end=*/false, options.skip_asserts,
+                    is_primary, &skipped_targets, &result);
+        if (result.instructions.size() >= effective_max) {
+          break;
         }
       }
-      MarkBranchTargets(&result);
+      FinalizeMultiChunkBranches(chunks, skipped_targets, &result);
       return result;
     }
   }
-  DecodeChunk(ctx, rva, 0, std::min<size_t>(max_insns, 64),
-              /*stop_on_leaf_end=*/true, &result);
-  MarkBranchTargets(&result);
+  DecodeChunk(ctx, rva, 0, std::min<size_t>(effective_max, 64),
+              /*stop_on_leaf_end=*/true, options.skip_asserts,
+              /*is_primary_entry_chunk=*/true, &skipped_targets, &result);
+  FinalizeMultiChunkBranches({}, skipped_targets, &result);
   return result;
 }
 
 DisasmResult DisassembleRange(const AnnotationContext& ctx, uint32_t start_rva,
                               size_t count) {
   DisasmResult result;
-  DecodeChunk(ctx, start_rva, 0, count, /*stop_on_leaf_end=*/false, &result);
+  DecodeChunk(ctx, start_rva, 0, count, /*stop_on_leaf_end=*/false,
+              /*skip_asserts=*/false, /*is_primary_entry_chunk=*/true, nullptr,
+              &result);
   MarkBranchTargets(&result);
   return result;
 }
 
 std::vector<VtableSlotInfo> AnalyzeVtableSlots(const AnnotationContext& ctx,
                                                uint32_t vtable_rva,
-                                               uint32_t count) {
+                                               uint32_t count,
+                                               uint32_t start_slot) {
   std::vector<VtableSlotInfo> slots;
   if (ctx.image == nullptr) {
     return slots;
   }
 
-  uint32_t limit = count;
-  if (limit == 0 && ctx.vtables != nullptr) {
-    if (const auto* vt = FindVtableByRva(*ctx.vtables, vtable_rva);
-        vt != nullptr && vt->slot_count > 0) {
-      limit = vt->slot_count;
+  uint32_t end_slot = 0;
+  bool auto_stop = false;
+  if (count > 0) {
+    end_slot = start_slot + count;
+  } else {
+    uint32_t total = 0;
+    if (ctx.vtables != nullptr) {
+      if (const auto* vt = FindVtableByRva(*ctx.vtables, vtable_rva);
+          vt != nullptr && vt->slot_count > 0) {
+        total = vt->slot_count;
+      }
+    }
+    if (total == 0) {
+      auto_stop = true;
+      end_slot = start_slot + 64U;
+    } else {
+      end_slot = total;
     }
   }
-  const bool auto_stop = (limit == 0);
-  if (limit == 0) {
-    limit = 64;
+  if (end_slot <= start_slot) {
+    return slots;
   }
 
-  slots.reserve(limit);
-  for (uint32_t i = 0; i < limit; ++i) {
+  slots.reserve(end_slot - start_slot);
+  for (uint32_t i = start_slot; i < end_slot; ++i) {
     const auto fn_va = ctx.image->ReadU64(vtable_rva + i * 8);
     if (!fn_va.has_value()) {
       break;

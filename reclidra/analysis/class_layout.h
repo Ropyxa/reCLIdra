@@ -19,6 +19,7 @@ struct ClassFieldAccess {
   bool is_read = false;
   bool is_write = false;
   bool is_subobject = false;
+  std::vector<uint32_t> pointer_strides;
   std::vector<uint32_t> methods;
 };
 
@@ -26,6 +27,11 @@ struct ClassLayoutResult {
   std::string class_name;
   uint32_t vtable_rva = 0;
   uint32_t vtable_offset = 0;
+  // Exact sizeof(Class) recovered from C++14 sized deleting destructor
+  // (`mov edx, sizeof(T)` before `operator delete`), or 0 if not observed.
+  uint32_t deleting_dtor_size = 0;
+  // Lower bound on layout size from highest observed `[this + offset + size]`.
+  uint32_t min_layout_size = 0;
   std::vector<RttiBaseClass> base_classes;
   std::vector<uint32_t> constructors;
   std::vector<uint32_t> analyzed_methods;

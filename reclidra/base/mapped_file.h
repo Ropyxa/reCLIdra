@@ -7,8 +7,24 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace reclidra::base {
+
+struct FileFingerprint {
+  uint64_t file_size = 0;
+  uint64_t last_write_ticks = 0;
+
+  [[nodiscard]] constexpr bool operator==(
+      const FileFingerprint& other) const noexcept {
+    return file_size == other.file_size &&
+           last_write_ticks == other.last_write_ticks;
+  }
+  [[nodiscard]] constexpr bool operator!=(
+      const FileFingerprint& other) const noexcept {
+    return !(*this == other);
+  }
+};
 
 // Read-only memory-mapped file with zero WinAPI leakage in the header.
 class MappedFile {
@@ -31,6 +47,9 @@ class MappedFile {
 
   [[nodiscard]] bool is_open() const noexcept { return view_ != nullptr; }
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  [[nodiscard]] const FileFingerprint& fingerprint() const noexcept {
+    return fingerprint_;
+  }
   [[nodiscard]] std::span<const uint8_t> bytes() const noexcept {
     if (view_ == nullptr || size_ == 0) {
       return {};
@@ -43,7 +62,17 @@ class MappedFile {
   void* mapping_handle_ = nullptr;
   const void* view_ = nullptr;
   size_t size_ = 0;
+  FileFingerprint fingerprint_{};
 };
+
+// Queries file size and last-write timestamp on disk without mapping the file.
+[[nodiscard]] std::optional<FileFingerprint> QueryFileFingerprint(
+    std::string_view utf8_path) noexcept;
+
+// Reads up to `max_bytes` from the start of `utf8_path` without holding an open
+// mapping. Returns std::nullopt if the file cannot be opened.
+[[nodiscard]] std::optional<std::vector<uint8_t>> ReadFilePrefix(
+    std::string_view utf8_path, size_t max_bytes);
 
 // Returns the directory containing the current executable (UTF-8).
 [[nodiscard]] std::string GetExecutableDirectory();
